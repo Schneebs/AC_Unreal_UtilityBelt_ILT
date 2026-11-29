@@ -36,6 +36,10 @@ namespace UBManager
             {
                 switch (args[0])
                 {
+                    case "--gear-check":
+                        if (args.Length < 3 || args.Length > 4) throw new ArgumentException("Expected --gear-check <baseline.json> <item.json> [balanced|damage|survival].");
+                        foreach (var line in GearCheck.Compare(args[1], args[2], Arg(args,3))) Out(line);
+                        return 0;
                     case "--check":
                     {
                         var latest = ReleaseFeed.GetLatestAsync(Arg(args, 1) ?? "stable").GetAwaiter().GetResult();

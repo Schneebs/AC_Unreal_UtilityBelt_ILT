@@ -104,7 +104,7 @@ namespace UBManager
             retailFolder.Text = string.IsNullOrEmpty(config.RetailFolder) ? RetailImporter.DefaultRoot : config.RetailFolder;
             installSelfButton.Visible = !SelfUpdater.IsRunningFromInstalledLocation;
 
-            clients.SelectedIndexChanged += (s, e) => { config.SelectedClient = Selected?.ClientPluginsDir; config.Save(); RefreshInstalled(); };
+            clients.SelectionChangeCommitted += (s, e) => { config.SelectedClient = Selected?.ClientPluginsDir; config.Save(); RefreshInstalled(); };
             addFolder.Click += (s, e) => AddFolder();
             openPlugins.Click += (s, e) => { var t = Selected; if (t != null) { Directory.CreateDirectory(t.InstalledDir); Process.Start("explorer.exe", t.InstalledDir); } };
             channel.SelectedIndexChanged += async (s, e) => { config.Channel = channel.SelectedIndex == 1 ? "beta" : "stable"; config.Save(); await CheckAsync(); };
@@ -147,9 +147,13 @@ namespace UBManager
             var found = ClientLocator.Find(config.ExtraClientFolders);
             clients.Items.Clear();
             foreach (var t in found) clients.Items.Add(t);
-            var keep = found.FirstOrDefault(t => config.SelectedClient != null && ClientLocator.SamePath(t.ClientPluginsDir, config.SelectedClient));
+            var keep = ClientLocator.Preferred(found, config.SelectedClient);
             if (keep != null) clients.SelectedItem = keep;
-            else if (found.Count > 0) clients.SelectedIndex = 0;
+            else if (found.Count > 0)
+                Log("Your saved client folder is unavailable. Choose a client to change the install target.");
+            if (keep != null && keep.Detected)
+                foreach (var alternate in found.Where(t => t.Detected && t != keep && t.Label.EndsWith("(launcher)", StringComparison.Ordinal)))
+                    Log(alternate.Label + " uses " + alternate.ClientPluginsDir + ". Choose that target if you start the game with this launcher.");
             if (found.Count == 0) Log("No AC:Unreal client found. Install the client, or use Add folder… for a source build.");
             RefreshInstalled();
         }
@@ -174,6 +178,8 @@ namespace UBManager
             var installed = t == null ? null : PluginInstaller.InstalledVersion(t);
             var isLink = t != null && PluginInstaller.IsLink(t.PluginDir(PluginInstaller.PluginId));
             installedLabel.Text = "Installed: " + (installed ?? "not installed") + (isLink ? " (developer link)" : "");
+            if (installed != null && PluginInstaller.PermissionReviewMessage(t) != null)
+                installedLabel.Text += " (enable in /acueplugins to approve changed permissions)";
             latestLabel.Text = "Latest: " + (latest == null ? "unknown" : latest.Version + " (" + (latest.Channel ?? config.Channel) + ")");
             var updateAvailable = latest != null && PluginInstaller.CompareVersions(latest.Version, installed) > 0;
             installButton.Text = installed == null ? "Install" : updateAvailable ? "Update to " + latest.Version : "Reinstall";

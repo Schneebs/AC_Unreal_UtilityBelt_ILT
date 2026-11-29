@@ -59,5 +59,41 @@ return {
                 t.ok(out.status and string.find(out.status, "applied", 1, true) ~= nil, "status reports success")
             end,
         },
+        {
+            snapshot = function(prev)
+                return reply(prev, { ["transactions.json"] = { { Timestamp = "2026-10-01T10:00:00", Type = "Sent", Amount = 731, Currency = "Pyreals", OtherPlayer = "Bob" } }, ["bankbalances.json"] = { Pyreals = 100, Luminance = 9876543210, LegendaryKeys = 0, MythicalKeys = 3, EnlightenedCoins = 4, WeaklyEnlightenedCoins = 5, LastUpdated = "2026-11-01T08:00:00" }, ["itemconversions.json"] = {
+                    { ItemName = "Test Jar", ItemsPerConversion = 3, CoinsPerConversion = 2 },
+                } })
+            end,
+            check = function(out, t)
+                local tx = out.state.ub_data.tx[1]
+                t.ok(tx.a == 731 and tx.k == "Sent" and tx.p == "Bob" and tx.retail_date == "2026-10-01T10:00:00", "imports the retail transaction into the Unreal log")
+                local bank = out.state.ub_data.bank
+                t.ok(bank.Luminance == 9876543210 and bank.LegendaryKeys == 0 and bank.retail_updated == "2026-11-01T08:00:00", "restores retail bank balances and timestamp")
+                local rates = out.state.ub_data.tracking.rates
+                t.ok(rates["test jar"].coins == 2 and rates["test jar"].items == 3, "imports retail character conversion rates")
+                t.ok(rates["ancient pyreal"] == nil, "retail conversion list replaces default rates")
+                t.ok(request_of(out).field=="ub_aliases","requests retail alias section")
+            end,
+        },
+        {
+            snapshot=function(prev)
+                return reply(prev,{Aliases={DefinedAliases={{Alias="^test$",Eat=true,Action={Type=2,Command="/say test"}}}}})
+            end,
+            check=function(out,t)
+                local rows=out.state.ub_data.alias_profiles["[character]"]
+                t.ok(rows[1].Action.Command=="/say test","imports nested retail alias action")
+                t.ok(request_of(out).field=="ub_events","requests retail event handlers")
+            end,
+        },
+        {
+            snapshot=function(prev)
+                return reply(prev,{GameEvents={GameEventHandlers={["$values"]={{GameEventType=3,Action={Type=0,Expression="$d=$gevt_droppeditems"}}}}}})
+            end,
+            check=function(out,t)
+                local rows=out.state.ub_data.event_profiles["[character]"]
+                t.ok(rows[1].GameEventType==3 and rows[1].Action.Expression=="$d=$gevt_droppeditems","imports typed retail event handler")
+            end,
+        },
     },
 }

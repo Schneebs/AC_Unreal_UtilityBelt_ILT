@@ -14,6 +14,8 @@ local game = {
 
 -- Queues a server command such as "/b" or "/attr str 1".
 local function game_send(text)
+    -- chat/send goes directly to ACE's Talk handler. Slash is a UI alias for @.
+    if string.sub(text, 1, 1) == "/" then text = "@" .. string.sub(text, 2) end
     game.sends[#game.sends + 1] = text
 end
 
@@ -22,7 +24,11 @@ local function game_send_tick(now)
     if #game.sends == 0 or now - game.last_send < SEND_INTERVAL then return nil end
     game.last_send = now
     game.next_send_id = game.next_send_id + 1
-    return { id = "ub_send_" .. game.next_send_id, service = "chat", operation = "send", text = table.remove(game.sends, 1) }
+    local send = table.remove(game.sends, 1)
+    if type(send)=="table" then
+        return {id="ub_send_"..game.next_send_id,service="chat",operation="send",recipient=send.recipient,text=send.text}
+    end
+    return { id = "ub_send_" .. game.next_send_id, service = "chat", operation = "send", text = send }
 end
 
 -- Server lines only (players can type anything, including fake "[BANK]" lines).

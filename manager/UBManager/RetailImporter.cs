@@ -42,7 +42,8 @@ namespace UBManager
         public const string ProfilesGroup = "r_profiles";
         public const string SharedGroup = "r_shared";
         private const int ReadLimitBytes = 256 * 1024;     // client returns at most 256 KiB per read
-        private static readonly string[] CharacterFiles = { "settings.json", "state.json", "aliases.json", "events.json" };
+        private static readonly string[] CharacterFiles = { "settings.json", "state.json", "aliases.json", "events.json", "gear-baseline.json" };
+        private static readonly string[] BankFiles = { "bankbalances.json", "transactions.json" };
         private static readonly string[] SharedFolderNames = { "autovendor", "autotrade", "equip", "itemgiver", "packsorter", "summons" };
         private static readonly HashSet<string> NotWorlds = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             { "profiles", "scripts", "scriptdata", "docs", "logs", "autovendor", "autotrade", "equip", "itemgiver", "packsorter", "summons" };
@@ -66,9 +67,9 @@ namespace UBManager
                     List<string> files;
                     try { files = Directory.GetFiles(charDir, "*.json").Select(Path.GetFileName).OrderBy(f => f).ToList(); }
                     catch { continue; }
-                    if (files.Count > 0) world.Characters.Add(new RetailCharacter { Name = Path.GetFileName(charDir), Dir = charDir, Files = files });
+                    if (files.Count > 0 || Directory.Exists(Path.Combine(charDir, "autotrade")) || Directory.Exists(Path.Combine(charDir, "autovendor")) || Directory.Exists(Path.Combine(charDir, "equip")) || Directory.Exists(Path.Combine(charDir, "itemgiver")) || BankFiles.Any(f => File.Exists(Path.Combine(charDir, "bankdata", f)))) world.Characters.Add(new RetailCharacter { Name = Path.GetFileName(charDir), Dir = charDir, Files = files });
                 }
-                if (world.Characters.Count > 0) scan.Worlds.Add(world);
+                if (world.Characters.Count > 0 || Directory.Exists(Path.Combine(worldDir, "autotrade")) || Directory.Exists(Path.Combine(worldDir, "autovendor")) || Directory.Exists(Path.Combine(worldDir, "equip")) || Directory.Exists(Path.Combine(worldDir, "itemgiver"))) scan.Worlds.Add(world);
             }
 
             var profilesDir = Path.Combine(root, "profiles");
@@ -116,7 +117,49 @@ namespace UBManager
             bool Wanted(string world) => worlds == null || worlds.Contains(world, StringComparer.OrdinalIgnoreCase);
             var library = target.LibraryDir(PluginInstaller.PluginId);
             Directory.CreateDirectory(library);
-            foreach (var old in Directory.GetDirectories(library, "r_*")) Directory.Delete(old, true);
+            var equipment = new EquipmentImport();
+            foreach (var old in Directory.GetDirectories(library, "r_*"))
+                if (!Path.GetFileName(old).Equals("r_equip", StringComparison.OrdinalIgnoreCase)) Directory.Delete(old, true);
+
+            void CopyRuleProfiles(string tool, string source, string destination)
+            {
+                if (!Directory.Exists(source) || PluginInstaller.IsLink(source)) return;
+                var files = Directory.GetFiles(source, "*.utl").AsEnumerable();
+                var list = Path.Combine(source, "autoAcceptList.json");
+                if (tool == "autotrade" && File.Exists(list)) files = files.Concat(new[] { list });
+                foreach (var file in files)
+                {
+                    var info = new FileInfo(file);
+                    if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length > 8 * 1024 * 1024)
+                    {
+                        notes.Add("Skipped linked or oversized " + tool + " profile: " + info.Name);
+                        continue;
+                    }
+                    Directory.CreateDirectory(destination);
+                    var dest = Path.Combine(destination, info.Name);
+                    if (tool == "equip")
+                    {
+                        if (!equipment.Copy(file, dest)) notes.Add("Kept existing local equipment profile: " + dest);
+                    }
+                    else File.Copy(file, dest, true);
+                }
+            }
+
+            // Preserve character, world and shared rule profiles separately.
+            foreach (var tool in new[] { "autotrade", "autovendor", "equip", "itemgiver" })
+            {
+                var root = Path.Combine(library, tool == "autotrade" ? "r_trade" : tool == "equip" ? "r_equip" : tool == "itemgiver" ? "r_itemgiver" : "r_vendor");
+                CopyRuleProfiles(tool, Path.Combine(scan.Root, tool), Path.Combine(root, "shared"));
+                foreach (var world in scan.Worlds.Where(w => Wanted(w.Name)))
+                {
+                    var worldRoot = Path.Combine(root, "worlds", world.Name);
+                    CopyRuleProfiles(tool, Path.Combine(world.Dir, tool), Path.Combine(worldRoot, "shared"));
+                    foreach (var character in world.Characters)
+                        CopyRuleProfiles(tool, Path.Combine(character.Dir, tool), Path.Combine(worldRoot, "characters", character.Name));
+                }
+            }
+
+            equipment.Prune(Path.Combine(library,"r_equip"));
 
             // Database rows, grouped by server (world) and character.
             var pvars = new Dictionary<string, Dictionary<string, Dictionary<string, object>>>(StringComparer.OrdinalIgnoreCase);
@@ -128,6 +171,7 @@ namespace UBManager
                 {
                     WithDatabaseCopy(scan.DatabasePath, ldb =>
                     {
+                        LandblockImporter.Import(ldb,Path.Combine(target.ClientPluginsDir,"lsd"),notes);
                         foreach (var d in ldb.GetCollection("persistent_variables").FindAll())
                             Bucket(Bucket(pvars, S(d, "Server")), S(d, "Character"))[S(d, "Name")] =
                                 new Dictionary<string, object> { ["type"] = S(d, "Type"), ["value"] = S(d, "Value") };
@@ -177,14 +221,30 @@ namespace UBManager
                         ["ub_source"] = new Dictionary<string, object> { ["world"] = worldName, ["character"] = name, ["imported"] = DateTime.UtcNow },
                     };
                     var rc = world?.Characters.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
+                    var extra = new SortedDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
                     if (rc != null)
                     {
                         AddJsonFile(doc, "ub_settings", Path.Combine(rc.Dir, "settings.json"), notes);
                         AddJsonFile(doc, "ub_state", Path.Combine(rc.Dir, "state.json"), notes);
                         AddJsonFile(doc, "ub_aliases", Path.Combine(rc.Dir, "aliases.json"), notes);
                         AddJsonFile(doc, "ub_events", Path.Combine(rc.Dir, "events.json"), notes);
-                        var extra = new SortedDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-                        foreach (var f in rc.Files.Where(f => !CharacterFiles.Contains(f, StringComparer.OrdinalIgnoreCase)))
+                        GearBaselineImporter.Import(library,rc.Dir,worldName,name,notes);
+                        foreach (var bankFile in BankFiles)
+                        {
+                            var nested = Path.Combine(rc.Dir, "bankdata", bankFile);
+                            var path = File.Exists(nested) ? nested : Path.Combine(rc.Dir, bankFile);
+                            if (!File.Exists(path)) continue;
+                            if (new FileInfo(path).Length > (bankFile == "transactions.json" ? 4 * ReadLimitBytes : ReadLimitBytes))
+                            {
+                                notes.Add($"Skipped oversized {path}");
+                                continue;
+                            }
+                            AddJsonFile(extra, bankFile, path, notes);
+                            if (bankFile == "transactions.json" && extra.TryGetValue(bankFile, out var rows) && rows is object[] history)
+                                extra[bankFile] = history.Skip(Math.Max(0, history.Length - 200)).ToArray();
+                        }
+                        foreach (var f in rc.Files.Where(f => !CharacterFiles.Contains(f, StringComparer.OrdinalIgnoreCase)
+                            && !BankFiles.Contains(f, StringComparer.OrdinalIgnoreCase)))
                         {
                             var path = Path.Combine(rc.Dir, f);
                             try
@@ -194,8 +254,24 @@ namespace UBManager
                             }
                             catch (Exception ex) { notes.Add($"Skipped unreadable {worldName}/{name}/{f} ({ex.Message})"); }
                         }
-                        if (extra.Count > 0) doc["ub_files"] = extra;
                     }
+                    const string conversions = "itemconversions.json";
+                    if (rc == null || !File.Exists(Path.Combine(rc.Dir, conversions)))
+                    {
+                        var serverFile = Path.Combine(scan.Root, worldName, conversions);
+                        var source = File.Exists(serverFile) ? serverFile : Path.Combine(scan.Root, conversions);
+                        if (File.Exists(source))
+                        {
+                            try
+                            {
+                                if (new FileInfo(source).Length <= ReadLimitBytes)
+                                    extra[conversions] = Json.Parse(File.ReadAllText(source, Encoding.UTF8));
+                                else notes.Add($"{source} is over 256 KiB and was skipped.");
+                            }
+                            catch (Exception ex) { notes.Add($"Skipped unreadable {source} ({ex.Message})"); }
+                        }
+                    }
+                    if (extra.Count > 0) doc["ub_files"] = extra;
                     if (pv != null && pv.TryGetValue(name, out var vars)) doc["ub_pvars"] = vars;
                     if (qv != null && qv.TryGetValue(name, out var qs)) AddChunked(doc, "ub_quests", qs);
                     CheckSections(doc, worldName + "/" + name, notes);
@@ -234,7 +310,31 @@ namespace UBManager
                     var rel = f.Substring(dir.Length).TrimStart('\\').Replace('\\', '/');
                     var size = new FileInfo(f).Length;
                     files.Add(new Dictionary<string, object> { ["name"] = rel, ["size"] = size });
-                    if (f.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && size <= ReadLimitBytes)
+                    bool summonsRules = folder.Equals("summons", StringComparison.OrdinalIgnoreCase) &&
+                        (rel.Equals("monster_autodamage_defaults.json", StringComparison.OrdinalIgnoreCase) ||
+                         rel.Equals("monster_overrides.json", StringComparison.OrdinalIgnoreCase));
+                    if (summonsRules)
+                    {
+                        try
+                        {
+                            if (size > 8 * 1024 * 1024) throw new InvalidDataException("file exceeds 8 MiB");
+                            var document = Json.ReadObjectFile(f);
+                            var rules = Json.GetObject(document, "MonsterToDamageOrder");
+                            if (rules == null) throw new InvalidDataException("missing MonsterToDamageOrder");
+                            var compact = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                            foreach (var row in rules)
+                            {
+                                if (row.Value is object[] order && order.Length > 0 && order.All(x => x is string))
+                                    compact[row.Key] = string.Join(" ", order.Cast<string>());
+                            }
+                            var export = new Dictionary<string, object> { ["MonsterToDamageOrder"] = compact };
+                            if (Encoding.UTF8.GetByteCount(Json.Stringify(export)) > ReadLimitBytes)
+                                throw new InvalidDataException("compact rules exceed 256 KiB");
+                            lists[rel] = export;
+                        }
+                        catch (Exception ex) { notes.Add("Skipped " + folder + "/" + rel + ": " + ex.Message); }
+                    }
+                    else if (f.EndsWith(".json", StringComparison.OrdinalIgnoreCase) && size <= ReadLimitBytes)
                         try { lists[rel] = Json.Parse(File.ReadAllText(f, Encoding.UTF8)); } catch { notes.Add("Skipped unreadable " + folder + "/" + rel); }
                 }
                 Json.WriteFile(Path.Combine(library, SharedGroup, SafeName(folder, 64) + ".json"),
@@ -256,10 +356,22 @@ namespace UBManager
                 }
             });
             log?.Invoke($"Imported {worldNames.Count} worlds, {characterCount} characters, {scan.Profiles.Count} profiles and {scan.SharedFolders.Count} shared folders.");
+            var trackerWorlds = new Dictionary<string,List<string>>(StringComparer.OrdinalIgnoreCase);
+            // An account-only filename cannot identify its world. Resolve using all known
+            // world/character memberships before applying the user's selected-world filter.
+            foreach(var world in scan.Worlds)
+            foreach(var character in world.Characters)
+            {
+                if(!trackerWorlds.TryGetValue(character.Name,out var names))
+                    trackerWorlds[character.Name]=names=new List<string>();
+                if(!names.Contains(world.Name,StringComparer.OrdinalIgnoreCase))names.Add(world.Name);
+            }
+            QuestTrackerImporter.Import(Path.Combine(scan.Root,"scriptdata","QuestTracker"),
+                Path.Combine(target.ClientPluginsDir,"State","QuestTrackerImports"),trackerWorlds,worlds,notes);
             return notes;
         }
 
-        private static void AddJsonFile(Dictionary<string, object> doc, string key, string path, List<string> notes)
+        private static void AddJsonFile(IDictionary<string, object> doc, string key, string path, List<string> notes)
         {
             if (!File.Exists(path)) return;
             try { doc[key] = Json.Parse(File.ReadAllText(path, Encoding.UTF8)); }

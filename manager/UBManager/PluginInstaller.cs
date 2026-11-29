@@ -21,6 +21,37 @@ namespace UBManager
             catch { return "?"; }
         }
 
+        // AC:Unreal binds Enable to the exact sorted permission set. The client owns
+        // this grant; the installer only reads it to explain a permission change.
+        public static string PermissionReviewMessage(ClientTarget target)
+        {
+            var settings = Path.Combine(target.ClientPluginsDir, "settings.json");
+            var manifest = Path.Combine(target.PluginDir(PluginId), "plugin.json");
+            if (!File.Exists(settings) || !File.Exists(manifest)) return null;
+            try
+            {
+                var saved = Json.Get(Json.ReadObjectFile(settings), PluginId);
+                const string prefix = "enabled:";
+                if (saved == null || !saved.StartsWith(prefix, StringComparison.Ordinal)) return null;
+                var plugin = Json.ReadObjectFile(manifest);
+                if (!plugin.TryGetValue("permissions", out var raw) || !(raw is object[] permissions)
+                    || permissions.Any(p => !(p is string))) return null;
+                var current = permissions.Cast<string>().Distinct(StringComparer.Ordinal).OrderBy(p => p, StringComparer.Ordinal).ToArray();
+                if (saved == prefix + string.Join(",", current)) return null;
+                var prior = saved.Substring(prefix.Length).Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+                var added = current.Except(prior, StringComparer.Ordinal).ToArray();
+                var detail = added.Length > 0 ? " Newly requested: " + string.Join(", ", added) + "." : "";
+                return "UtilityBelt is installed. Its permission list changed." + detail +
+                    " Open /acueplugins, press Refresh, and enable UtilityBelt to approve this version.";
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException ||
+                ex is ArgumentException || ex is InvalidOperationException || ex is InvalidDataException)
+            {
+                // The game may be saving preferences while the manager refreshes.
+                return null;
+            }
+        }
+
         private static string BackupDir(ClientTarget t) => Path.Combine(t.ManagerWorkDir, "backup", PluginId);
 
         public static string BackupVersion(ClientTarget t)
@@ -63,8 +94,16 @@ namespace UBManager
             var manifest = Path.Combine(stagedPlugin, "plugin.json");
             if (!File.Exists(manifest) || !File.Exists(Path.Combine(stagedPlugin, "main.lua")))
                 throw new InvalidDataException("The download does not contain a complete plugin.");
-            if (Json.Get(Json.ReadObjectFile(manifest), "id") != PluginId)
+            var metadata = Json.ReadObjectFile(manifest);
+            if (Json.Get(metadata, "id") != PluginId)
                 throw new InvalidDataException("The download is not the UtilityBelt plugin.");
+
+            // Native discovery accepts numeric API 1 or 2 and skips other manifests.
+            // Check this before moving the currently working plugin or its backup.
+            if (!metadata.TryGetValue("api", out var api) ||
+                !(api is int || api is long || api is decimal || api is double) ||
+                !(Convert.ToDouble(api) == 1 || Convert.ToDouble(api) == 2))
+                throw new InvalidDataException("The UtilityBelt package has an unsupported or missing plugin API.");
 
             Directory.CreateDirectory(t.InstalledDir);
             var backup = BackupDir(t);
@@ -83,6 +122,8 @@ namespace UBManager
                 Directory.Move(stagedPlugin, live);
                 if (Directory.Exists(oldBackup)) Directory.Delete(oldBackup, true);
                 log?.Invoke("Installed version " + InstalledVersion(t) + (hadLive ? "; the previous version is kept for rollback." : "."));
+                var review = PermissionReviewMessage(t);
+                if (review != null) log?.Invoke(review);
             }
             catch
             {
@@ -109,6 +150,8 @@ namespace UBManager
             Directory.Move(backup, live);
             if (Directory.Exists(swap)) Directory.Move(swap, backup);   // the rolled-back version becomes the new backup
             log?.Invoke("Restored version " + InstalledVersion(t) + ".");
+            var review = PermissionReviewMessage(t);
+            if (review != null) log?.Invoke(review);
         }
 
         public static void Uninstall(ClientTarget t, bool removeSavedData, Action<string> log)

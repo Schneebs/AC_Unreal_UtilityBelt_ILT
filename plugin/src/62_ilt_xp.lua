@@ -15,7 +15,7 @@ local XP_ATTRS = {
     { key = "MaxMana", abbr = "man", auto = "XPCalculator.AutoUpgradeMana", chat = "mana", base = "base_mana" },
 }
 
-local xp = { getting_until = 0, status = "", auto_next = 0, waiting = nil, wait_until = 0 }
+local xp = { quoted_at = {}, getting_until = 0, status = "", auto_next = 0, waiting = nil, wait_until = 0 }
 
 local function xp_attr(name)
     local l = string.lower(name or "")
@@ -35,6 +35,78 @@ local function xp_unassigned(snapshot)
     return tonumber(q["2"] or q[2]) or 0, tonumber(q["1"] or q[1]) or 0
 end
 
+function xp.meter_text(snapshot, duration, experience, luminance)
+    local function amount(n)
+        local suffix = { "", "k", "m", "b" }
+        local i = 1
+        while n >= 1000 and i < #suffix do n, i = n / 1000, i + 1 end
+        local value = string.format("%.2f", n)
+        while value:sub(-1) == "0" do value = value:sub(1, -2) end
+        if value:sub(-1) == "." then value = value:sub(1, -2) end
+        return value .. suffix[i]
+    end
+    local quads = snapshot.char_quads or {}
+    local has_lum = (snapshot.level or 0) >= 200 and (quads["7"] or quads[7] or 0) ~= 0
+    local parts = {}
+    if opt("XPMeter.ShowTotals") then
+        parts[#parts + 1] = amount(experience) .. " XP" .. (has_lum and " and " .. amount(luminance) .. " LUM" or "")
+    end
+    if opt("XPMeter.ShowTime") then
+        local seconds = math.floor(duration)
+        local prefix = ""
+        if seconds >= 86400 then prefix = tostring(seconds // 86400) .. "d" end
+        if seconds >= 3600 then prefix = prefix .. tostring(seconds // 3600 % 24) .. "h" end
+        if seconds >= 60 then prefix = prefix .. tostring(seconds // 60 % 60) .. "m" end
+        parts[#parts + 1] = prefix .. string.format("%.0f", seconds < 60 and duration or seconds % 60) .. "s"
+    end
+    local rate = duration > 0 and 3600 / duration or 0
+    parts[#parts + 1] = amount(experience * rate) .. " XP/hr" .. (has_lum and " and " .. amount(luminance * rate) .. " LUM/hr" or "")
+    return table.concat(parts, ", ")
+end
+
+function settings.xp_meter_enabled(enabled)
+    local meter = xp.meter
+    if not meter then return end
+    if enabled and meter.enabled == false then
+        meter.started, meter.base_xp, meter.base_lum = game.now, meter.last_xp, meter.last_lum
+    end
+    meter.enabled = enabled
+end
+
+function xp.reset_meter(snapshot)
+    local meter = xp.meter
+    if not meter or not snapshot.xp_meter then chat_line("XP meter requires the updated Unreal client") return end
+    chat_line("Resetting XP Meter after " .. tostring(game.now - meter.started) .. " seconds, "
+        .. tostring(meter.last_xp - meter.base_xp) .. " XP, and " .. tostring(meter.last_lum - meter.base_lum) .. " LUM")
+    meter.started, meter.base_xp, meter.base_lum = game.now, meter.last_xp, meter.last_lum
+    return 1
+end
+
+ilt_commands.xpmeter = function(args, snapshot)
+    local action = string.lower(trim(args))
+    if action == "reset" then
+        xp.reset_meter(snapshot)
+    elseif action == "on" or action == "true" or action == "off" or action == "false" then
+        local enabled = action == "on" or action == "true"
+        opt_set("XPMeter.Enabled", enabled)
+        chat_line(enabled and "Enabled." or "Disabled.")
+    else
+        chat_line("Usage: /ub xpmeter on|off|reset")
+    end
+end
+
+ilt_commands.xpdebug = function(snapshot)
+    local d = data_get("xp")
+    local count = 0
+    for _, attr in ipairs(XP_ATTRS) do
+        if d.costs and d.costs[attr.key] then count = count + 1 end
+    end
+    chat_line(string.format("XP Calculator | Server: %s | Character: %s | Refresh: %s | Costs: %d/%d | Auto-upgrade: %s | Awaiting confirmation: %s",
+        snapshot.server or "unknown", snapshot.character_name or "unknown",
+        game.now < xp.getting_until and "pending" or "idle", count, #XP_ATTRS,
+        opt("XPCalculator.AutoUpgradeEnabled") and "enabled" or "disabled", xp.waiting or "none"))
+end
+
 local function xp_chat(lines)
     for _, line in ipairs(lines) do
         -- "[XP] Your XP cost for next 1 Strength level is: 5,535,144,505"
@@ -47,6 +119,7 @@ local function xp_chat(lines)
             if a and cost then
                 local d = data_get("xp")
                 d.costs = d.costs or {}
+                xp.quoted_at[a.key] = game.now
                 d.costs[a.key] = cost
                 d.updated = game.unix
                 data_changed()
@@ -61,6 +134,7 @@ local function xp_chat(lines)
             if a and v then
                 local d = data_get("xp")
                 d.values = d.values or {}
+                xp.quoted_at[a.key] = nil
                 d.values[a.key] = v
                 data_changed()
                 if xp.waiting == a.key then
@@ -93,17 +167,24 @@ local function xp_auto_tick(snapshot)
     end
     local unassigned = xp_unassigned(snapshot)
     local order = split_commas(tostring(opt("XPCalculator.AutoUpgradePriority") or ""))
+    local missing_cost = false
     for _, name in ipairs(order) do
         local a = xp_attr(name)
         local cost = a and d.costs and d.costs[a.key]
-        if a and cost and opt(a.auto) == true and unassigned >= cost then
+        if a and opt(a.auto) and (not xp.quoted_at[a.key] or game.now - xp.quoted_at[a.key] > 60) then
+            missing_cost = true
+        elseif a and cost and opt(a.auto) == true and unassigned >= cost then
+            xp.quoted_at[a.key] = nil
             game_send("/attr " .. a.abbr .. " 1")
             xp.waiting, xp.wait_until = a.key, game.now + 6
             xp.status = "Auto-upgrading " .. a.key .. " +1 (cost " .. short_number(cost) .. ")"
             return
         end
     end
-    xp.status = "Auto-upgrade: nothing affordable"
+    if missing_cost then
+        xp_refresh()
+        xp.status = "Auto-upgrade: waiting for current attribute costs"
+    else xp.status = "Auto-upgrade: nothing affordable" end
     xp.auto_next = game.now + math.max(1, opt("XPCalculator.AutoUpgradeInterval") or 5) * 60
 end
 
@@ -155,8 +236,8 @@ local function xp_events(snapshot)
         if e.type == "click" then
             if id == "ub_xp_refresh" then xp_refresh() end
             for _, a in ipairs(XP_ATTRS) do
-                if id == "ub_xp_p1_" .. a.abbr then game_send("/attr " .. a.abbr .. " 1") end
-                if id == "ub_xp_p10_" .. a.abbr then game_send("/attr " .. a.abbr .. " 10") end
+                if id == "ub_xp_p1_" .. a.abbr then xp.quoted_at[a.key] = nil; game_send("/attr " .. a.abbr .. " 1") end
+                if id == "ub_xp_p10_" .. a.abbr then xp.quoted_at[a.key] = nil; game_send("/attr " .. a.abbr .. " 10") end
             end
         elseif e.type == "change" and id == "ub_xp_interval" then
             local n = tonumber(e.value)

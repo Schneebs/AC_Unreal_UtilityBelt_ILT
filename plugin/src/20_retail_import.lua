@@ -7,6 +7,7 @@
 -- the player presses Import from retail. The settings are then saved in the
 -- character's plugin state; later edits (window or /ub opt) are saved the same way.
 
+local import_bank_balances, import_transactions
 local RETAIL_TIMEOUT = 10          -- seconds to wait for a service result
 local PATCH_MAX_NODES = 30000      -- client limits for profile_patch trees
 local PATCH_MAX_STRING = 4000      -- bytes (client limit 4,096)
@@ -78,6 +79,16 @@ local function sanitize(value, depth, budget)
 end
 
 -- Starts a fresh match (button press or first login with no saved match).
+function retail.rule_source(setting)
+    local chosen=settings_get(settings.by_name[setting])
+    if chosen=="[character]" then return retail.group,retail.file,chosen end
+    local group=retail.profiles_group or "r_profiles"
+    for _,row in ipairs(retail.named_profiles or {}) do
+        if type(row)=="table" and row.name==chosen and type(row.file)=="string" then return group,row.file,chosen end
+    end
+    return group,chosen,chosen
+end
+
 local function retail_begin()
     retail.phase, retail.pending, retail.remembered = "index", nil, false
     retail.world, retail.group, retail.character, retail.file = nil, nil, nil, nil
@@ -141,6 +152,8 @@ local function retail_tick(snapshot, wants_import)
             retail.status = "Retail import: no retail data found. Run UB Manager's Import first."
             return out
         end
+        retail.named_profiles=result.data.profiles or {}
+        retail.profiles_group=result.data.profiles_group or "r_profiles"
         local server = normalize(snapshot.server)
         for _, w in ipairs(result.data.worlds or {}) do
             if type(w) == "table" and normalize(w.name) == server then retail.world, retail.group = w.name, w.group end
@@ -192,24 +205,91 @@ local function retail_tick(snapshot, wants_import)
             out.requests = { r }
             return out
         end
-        retail.phase = "done"
         if not result.ok or type(result.data) ~= "table" then
-            retail.status = "Retail import: " .. tostring(retail.character) .. " has no retail settings (it uses UB defaults on retail too)"
+            retail.status = "Retail import: " .. tostring(retail.character) .. " has no retail settings"
+        else
+            local budget = { nodes = 0, dropped = 0 }
+            settings_replace(sanitize(result.data, 1, budget) or {})
+            if not retail.remembered then
+                local new_state = {}
+                for k, v in pairs(state) do new_state[k] = v end
+                new_state.ub_retail = {
+                    world = retail.world, group = retail.group, character = retail.character,
+                    file = retail.file, imported = snapshot.unix_time,
+                }
+                out.state = new_state
+            end
+            retail.status = "Retail settings applied from " .. tostring(retail.world) .. "/" .. tostring(retail.character)
+                .. (budget.dropped > 0 and (" (" .. budget.dropped .. " oversized values skipped)") or "")
+        end
+        retail.phase = "files"
+        result = nil
+    end
+    if retail.phase == "files" then
+        if not result then
+            local id, r = retail_request("read", retail.group, retail.file, "ub_files")
+            retail.pending = { id = id, sent = now }
+            out.requests = { r }
             return out
         end
-        local budget = { nodes = 0, dropped = 0 }
-        settings_replace(sanitize(result.data, 1, budget) or {})
-        if not retail.remembered then
-            local new_state = {}
-            for k, v in pairs(state) do new_state[k] = v end
-            new_state.ub_retail = {
-                world = retail.world, group = retail.group, character = retail.character,
-                file = retail.file, imported = snapshot.unix_time,
-            }
-            out.state = new_state
+        retail.phase = "aliases"
+        if result.ok and type(result.data) == "table" then
+            for filename, entries in pairs(result.data) do
+                if type(filename) == "string" and string.lower(filename) == "bankbalances.json" and type(entries) == "table" then
+                    if import_bank_balances(entries) then retail.status = retail.status .. ". Bank balances restored." end
+                elseif type(filename) == "string" and string.lower(filename) == "transactions.json" and type(entries) == "table" then
+                    if import_transactions(entries) then retail.status = retail.status .. ". Transaction history restored." end
+                elseif type(filename) == "string" and string.lower(filename) == "itemconversions.json" and type(entries) == "table" then
+                    local rates, invalid = {}, false
+                    for _, entry in pairs(entries) do
+                        local name = type(entry) == "table" and entry.ItemName
+                        local items = type(entry) == "table" and math.tointeger(tonumber(entry.ItemsPerConversion) or 0)
+                        local coins = type(entry) == "table" and math.tointeger(tonumber(entry.CoinsPerConversion) or 0)
+                        if type(name) ~= "string" or trim(name) == "" or #name > 128 or not items or items < 1 or not coins or coins < 1 then
+                            invalid = true
+                            break
+                        end
+                        name = trim(name)
+                        rates[string.lower(name)] = { name = name, items = items, coins = coins }
+                    end
+                    if invalid then
+                        retail.status = retail.status .. ". Invalid item conversions skipped."
+                    else
+                        settings.data.tracking = settings.data.tracking or {}
+                        settings.data.tracking.rates = rates
+                        settings.dirty = true
+                        retail.status = retail.status .. ". Item conversions applied."
+                    end
+                end
+            end
         end
-        retail.status = "Retail settings applied from " .. tostring(retail.world) .. "/" .. tostring(retail.character)
-            .. (budget.dropped > 0 and (" (" .. budget.dropped .. " oversized values skipped)") or "")
+    end
+    if retail.phase=="aliases" then
+        if not result or result.id~=retail.alias_id then
+            local group,file,chosen=retail.rule_source("aliases.profile")
+            retail.alias_profile=chosen
+            local id,r=retail_request("read",group,file,"ub_aliases")
+            retail.pending,retail.alias_id={id=id,sent=now},id
+            out.requests={r}
+            return out
+        end
+        if result.ok and settings.aliases.import(result.data,false,retail.alias_profile) then retail.status=retail.status..". Aliases restored." end
+        retail.phase="events"
+        result=nil
+    end
+    if retail.phase=="events" then
+        if not result or result.id~=retail.events_id then
+            local group,file,chosen=retail.rule_source("gameevents.profile")
+            retail.events_profile=chosen
+            local id,r=retail_request("read",group,file,"ub_events")
+            retail.pending,retail.events_id={id=id,sent=now},id
+            out.requests={r}
+            return out
+        end
+        if result.ok and settings.gameevents.import(result.data,false,retail.events_profile) then
+            retail.status=retail.status..". Event handlers restored."
+        end
+        retail.phase="done"
     end
     return out
 end

@@ -28,6 +28,9 @@ for _, tool in ipairs(UB_SCHEMA) do
     end
 end
 
+-- Retail QuestBonus.Init disables automatic login requests for new users.
+settings.by_name["questbonus.autorequest"].default = false
+
 local function split_dots(name)
     local parts, start = {}, 1
     while true do
@@ -71,7 +74,12 @@ local function settings_raw(entry)
     return node
 end
 
+settings.arrow_axes={["Arrow.TargetNS"]="ns",["Arrow.TargetEW"]="ew"}
 local function settings_get(entry)
+    local axis=settings.arrow_axes[entry.name]
+    if axis and settings.arrow_target then return settings.arrow_target[axis] or 0 end
+    if entry.name=="Arrow.Enabled" and settings.arrow_visible~=nil then return settings.arrow_visible end
+    if entry.name=="VisualNav.Enabled" and settings.route_visible~=nil then return settings.route_visible end
     local v = settings_raw(entry)
     if v == nil then return deep_copy(entry.default) end
     return v
@@ -96,6 +104,24 @@ local function settings_put(entry, value)
         end
     else
         node[parts[#parts]] = value
+    end
+    local axis=settings.arrow_axes[entry.name]
+    if axis and settings.arrow_target then
+        settings.arrow_target[axis]=value or entry.default
+        settings.send_arrow_target=true
+    end
+    if entry.name=="Arrow.Enabled" and settings.arrow_visible~=nil then
+        settings.arrow_visible=value
+        if value==nil then settings.arrow_visible=entry.default end
+        settings.arrow_request=settings.arrow_visible
+    end
+    if entry.name=="VisualNav.Enabled" and settings.route_visible~=nil then
+        settings.route_visible=value
+        if value==nil then settings.route_visible=entry.default end
+        settings.route_request=settings.route_visible
+    end
+    if entry.name == "XPMeter.Enabled" and settings.xp_meter_enabled then
+        settings.xp_meter_enabled(settings_get(entry))
     end
     settings.dirty = true
 end
@@ -141,6 +167,9 @@ local function settings_parse(entry, text)
     elseif t == "float" then
         local n = tonumber(text)
         if not n then return nil, "expected a number" end
+        if settings.arrow_axes[entry.name] and not (n>=-102 and n<=102) then
+            return nil, "Waypoint coordinates must be between -102 and 102"
+        end
         return n
     elseif t == "string" or t == "enum" then
         return text
@@ -185,6 +214,11 @@ end
 
 -- Loads saved values on the first callback for a character.
 local function settings_load(state)
+    if state.ucm_pvar_revision ~= settings.pvar_revision then
+        local vars = type(state.ub_data) == "table" and state.ub_data.pvars
+        settings.data.pvars = type(vars) == "table" and deep_copy(vars) or {}
+        settings.pvar_revision = state.ucm_pvar_revision
+    end
     if settings.loaded then return end
     if type(state.ub_settings) == "table" then
         settings.values = deep_copy(state.ub_settings)

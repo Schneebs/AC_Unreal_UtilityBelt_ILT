@@ -150,5 +150,56 @@ return {
                 t.ok(any_color and string.sub(any_color.value, 1, 1) == "#" and #any_color.value == 9, "color settings use the color picker (#RRGGBBAA)")
             end,
         },
+        {
+            snapshot = function() return snap({ {type="command",text="/ub chatfilter ALL true"} },last_state) end,
+            check = function(out,t)
+                remember(out)
+                local f=last_state.ub_settings.ChatFilter
+                t.ok(f.AttackOnYou.YouEvaded and f.Recharge.HealKit and f.Message.NpcTells and not f.Enabled, "all filter groups change without enabling the tool")
+            end,
+        },
+        {
+            snapshot = function() return snap({ {type="command",text="/ub chatfilter recharge false"} },last_state) end,
+            check = function(out,t)
+                remember(out)
+                local f=last_state.ub_settings.ChatFilter
+                t.ok(not f.Recharge and f.AttackOnYou.YouEvaded, "resetting recharge preserves other filter groups")
+            end,
+        },
+        {
+            snapshot = function() return snap({ {type="command",text="opt set ChatFilter.Enabled true"} },last_state) end,
+            check = function(out,t)
+                remember(out)
+                local self_words = 0
+                for _, rule in ipairs(out.chat_filters or {}) do
+                    if rule.sender == "Reawakener" and rule.chat_type == 17 then self_words = self_words + 1 end
+                end
+                t.ok(self_words == 3, "self incantation filters require this character and the spellcasting channel")
+                local senders = {}
+                for _, rule in ipairs(out.chat_filters or {}) do
+                    if rule.chat_type == 3 then senders[rule.id] = rule.sender_type end
+                end
+                t.ok(senders["Message.NpcTells"] == "npc" and senders["Message.VendorTells"] == "vendor", "incoming tells are filtered by the selected speaker classes")
+                t.ok(out.chat_filters and #out.chat_filters == 29 and out.chat_filters[29].id == "quest_dump", "enabled non-recharge retail filters coexist with quest refresh")
+            end,
+        },
+        {
+            snapshot = function() return snap({ {type="command",text="chatfilter recharge true"} },last_state) end,
+            check = function(out,t)
+                remember(out)
+                local seen = {}
+                for _, rule in ipairs(out.chat_filters or {}) do
+                    t.ok(not seen[rule.id], "native filter ID is unique: " .. rule.id)
+                    seen[rule.id] = true
+                end
+                t.ok(#out.chat_filters == 32 and seen.quest_dump, "all supported rules and quest refresh fit the native 32-rule limit")
+            end,
+        },
+        {
+            snapshot = function() return snap({ {type="command",text="opt set ChatFilter.Enabled false"} },last_state) end,
+            check = function(out,t)
+                t.ok(out.chat_filters and #out.chat_filters == 1 and out.chat_filters[1].id == "quest_dump", "disabling ChatFilter preserves the active quest filter")
+            end,
+        },
     },
 }

@@ -8,16 +8,18 @@ plugin-API additions go to [Thwargle/ACE](https://github.com/Thwargle/ACE).
 
 ## Status
 
-Early development. No UB tools are ported yet. What works:
+The local beta includes retail settings and import, quests and expressions, the Waypoint arrow, world nametags, chat filtering, AutoTinker planning, and ILT tools. Use `/ub` to open UtilityBelt and `/ub help` to see the commands available in your build.
+
+Beta.340 adds a rule-based Chat Log and the ILT Pets, Split, and Jewelry pages. Automatic pet handling and saving chat logs to disk require matching native host support. Split and Jewelry have been exercised with simulated inventories. Live ILT item application is still unverified.
 
 - **Settings window** with every retail UB setting (55 tools, 453 settings) under its retail name,
   type and default: pick a tool or filter across all of them, edit with checkboxes, numbers, text and
   color pickers, and **Reset** a changed setting. Settings are saved per character, in retail's
   `settings.json` shape (only non-default values), so each tool uses them as soon as it is ported.
 - **`/ub opt`**: `list [filter]`, `get <option>`, `set <option> <value>`, `toggle <option>`, and
-  `add`/`remove`/`clear` for list settings, as in retail. AC:Unreal doesn't route `/ub` to plugins
-  yet, so type `/plugin utilitybelt opt ...` (pasting a full `/ub opt ...` after it also works).
-  `/plugin utilitybelt` alone opens the window; `/plugin utilitybelt help` lists commands.
+  `add`/`remove`/`clear` for list settings, as in retail. In the extended client, enable UtilityBelt in Plugin Manager and type `/ub`
+  to open its window. Use `/ub help` to list commands or `/ub help opt` for option syntax.
+  Clients with the generic plugin command can also use `/plugin utilitybelt opt ...`.
 - **Import from retail** replaces the character's settings with its retail ones (see UB Manager below).
   It runs automatically the first time each character logs in.
 
@@ -113,4 +115,4 @@ UtilityBelt features the AC:Unreal plugin API can't support yet. These become re
 
 | UB feature | What the API is missing | Raised |
 | --- | --- | --- |
-| `/ub ...` commands | A way for a plugin to claim a chat command prefix (e.g. manifest `"chat_command": "ub"` routing `/ub x` like `/acueplugin utilitybelt x`) | Not yet |
+| `/ub ...` commands | The extended client routes the retail prefix to the installed UtilityBelt companion. | Implemented in extended client |

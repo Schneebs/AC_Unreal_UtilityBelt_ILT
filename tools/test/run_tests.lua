@@ -31,7 +31,7 @@ local function unavailable(name)
     return function() error(name .. " is not emulated by the test harness", 2) end
 end
 
-local function make_env()
+local function make_env(case)
     local env = {
         assert = assert, error = error, ipairs = ipairs, next = next, pairs = pairs,
         select = select, tonumber = tonumber, tostring = tostring, type = type,
@@ -39,8 +39,25 @@ local function make_env()
         _VERSION = _VERSION,
         table = table, math = math, utf8 = utf8, string = sandbox_string(),
         workavailable = function() return true end,
-        regextest = unavailable("regextest"), regexmatch = unavailable("regexmatch"),
-        lootmatch = unavailable("lootmatch"), spellindex = unavailable("spellindex"),
+        ucmoptionvalue = function(name, n)
+            if name == "EnableCombat" then return n == 1 and "true" or "false" end
+        end,
+        ucmtextoptionvalue = function(name, value)
+            if name == "BuffProfile-Prots" and value == "af" then return "AF" end
+        end,
+        datcomparablespells = case.datcomparablespells, datspellscarabs = case.datspellscarabs,
+        datspelldata = case.datspelldata or function(id)
+            if id == 2 then return { School="Life Magic",Difficulty=100,ComponentIds={1,1} } end
+            if id == 1 then return { Id = 1, Name = "Strength Other I", CasterEffect = 17, Mana = 12, ComponentIds = { 8, 9, 8 } } end
+        end,
+        datcomponentdata = function(id)
+            if id == 1 then return { Id = 1, Name = "Fixture Scarab", IconId = 10, GestureId = 11, GestureSpeed = 1.5,
+                BurnRate = 0.25, SortKey = 6, Type = "Scarab", Word = "fixture" } end
+        end,
+        datcomponentname = function(id) if id == 1 then return "Fixture Scarab" end end,
+        datspellname = function(id) if id == 1 then return "Strength Other I" end end,
+        tryregextest = case.tryregextest, regextest = unavailable("regextest"), regexmatch = unavailable("regexmatch"),
+        lootmatch = case.lootmatch or unavailable("lootmatch"), spellindex = unavailable("spellindex"),
         ucmcommand = unavailable("ucmcommand"), vtcommand = unavailable("vtcommand"),
     }
     env._G = env
@@ -74,7 +91,7 @@ for i = 2, #arg do
     local case = dofile(arg[i])
     io.write(("case %s (%s)\n"):format(case.name or "?", arg[i]))
     -- Fresh VM per case, as the client starts a fresh VM per plugin start.
-    local chunk, err = load(source, "=main.lua", "t", make_env())
+    local chunk, err = load(source, "=main.lua", "t", make_env(case))
     if not chunk then
         failures = failures + 1
         io.write("  FAIL load: " .. tostring(err) .. "\n")
@@ -88,6 +105,12 @@ for i = 2, #arg do
             for n, step in ipairs(case.steps or {}) do
                 -- A step's snapshot may be a function of the previous output (e.g. to answer
                 -- a service request with its id).
+                if step.restart then
+                    local reloaded = assert(load(source, "=main.lua", "t", make_env(case)))
+                    local started, fresh = limited(reloaded)
+                    assert(started and type(fresh) == "function", "plugin restart failed")
+                    callback = fresh
+                end
                 local snapshot = step.snapshot
                 if type(snapshot) == "function" then snapshot = snapshot(previous) end
                 local ok2, out = limited(callback, deep_copy(snapshot or {}), deep_copy(step.profile or {}))
