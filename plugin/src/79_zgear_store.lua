@@ -56,22 +56,31 @@ function store.add(row,token)
     store.pending[#store.pending+1]={row=row,token=token or ("row-"..tostring(row.id).."-"..store.serial)}
     store.rows[#store.rows+1]=row;if #store.rows>100 then table.remove(store.rows,1) end
 end
--- Adds one packed row to the document unless its token is already there. True when it was new.
-local function append(doc,packed,token,legacy,order)
-    for _,t in ipairs(doc.tokens) do if t==token then return false end end
-    for _,r in ipairs(doc.rows) do if r.token==token then return false end end
+-- Adds one packed row to the document unless its token is already there (seen holds the document's tokens). True when
+-- it was new. Sorting and trimming wait for finish(), so a 100-row migration stays inside one tick's budget.
+local function append(doc,seen,packed,token,legacy,order)
+    if seen[token] then return false end
+    seen[token]=true
     packed.token,packed.legacy,packed.order=token,legacy,legacy and order or doc.revision+1
     doc.rows[#doc.rows+1]=packed
+    doc.tokens[#doc.tokens+1]=token
+    doc.revision=doc.revision+1
+    return true
+end
+local function finish(doc)
     -- legacy rows first, each group in its own order
     table.sort(doc.rows,function(a,b)
         if (a.legacy==true)~=(b.legacy==true) then return a.legacy==true end
         return (tonumber(a.order) or 0)<(tonumber(b.order) or 0)
     end)
-    while #doc.rows>100 do table.remove(doc.rows,1) end
-    doc.tokens[#doc.tokens+1]=token
-    while #doc.tokens>512 do table.remove(doc.tokens,1) end
-    doc.revision=doc.revision+1
-    return true
+    local function trim(list,limit)
+        local extra=#list-limit
+        if extra<=0 then return end
+        for i=1,limit do list[i]=list[i+extra] end
+        for i=#list,limit+1,-1 do list[i]=nil end
+    end
+    trim(doc.rows,100)
+    trim(doc.tokens,512)
 end
 local function send(requests,op,data,now)
     store.serial=store.serial+1
@@ -81,15 +90,19 @@ local function send(requests,op,data,now)
 end
 local function merge()
     local doc=store.doc
+    local seen={}
+    for _,t in ipairs(doc.tokens) do seen[t]=true end
+    for _,r in ipairs(doc.rows) do if r.token then seen[r.token]=true end end
     local old=settings.data.gear_upgrade_log
     if old and not store.migrated then
         -- the last 100 old rows, in their old order; the settings copy stays until a file holding them is saved
-        for i=math.max(1,#old-99),#old do append(doc,pack(old[i]),legacy_token(i,old[i]),true,i) end
+        for i=math.max(1,#old-99),#old do append(doc,seen,pack(old[i]),legacy_token(i,old[i]),true,i) end
         store.migrated,store.dirty=true,true
     end
     for _,p in ipairs(store.pending) do
-        if append(doc,pack(p.row),p.token,false) then store.dirty=true end
+        if append(doc,seen,pack(p.row),p.token,false) then store.dirty=true end
     end
+    finish(doc)
     store.pending={}
     store.rows={}
     for _,row in ipairs(doc.rows) do store.rows[#store.rows+1]=unpack_row(row) end

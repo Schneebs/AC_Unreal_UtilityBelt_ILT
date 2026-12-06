@@ -28,7 +28,7 @@ local function loot_report(row,verdict,explanation)
     elseif verdict=="InsufficientData" then outcome="insufficient data"
     elseif verdict=="ClearUpgrade" or verdict=="NeedsReview" then outcome="would keep"
     else outcome="would reject" end
-    local reason=string.format("%s Â· %s Â· %s%s Â· %s%s",row.name or "Item",outcome,row.action,row.rule~="" and " ("..row.rule..")" or "",verdict or "",row.protected and " Â· protected rule" or "")
+    local reason=string.format("%s · %s · %s%s · %s%s",row.name or "Item",outcome,row.action,row.rule~="" and " ("..row.rule..")" or "",verdict or "",row.protected and " · protected rule" or "")
     local new_record={id=row.id,name=row.name,category=row.category,explanation=explanation,outcome=outcome,actual=row.action,amount=row.amount,rule=row.rule,protected=row.protected,native_keep=native,verdict=verdict,message=reason}
     gear.store.add(new_record,row.token)
     gear.last_observation=reason
@@ -42,7 +42,7 @@ function gear.upgrade(rest,s)
     elseif cmd=="preset" and ({balanced=0,damage=1,survival=2})[w[2]] then put("UpgradePreset",({balanced=0,damage=1,survival=2})[w[2]])
     elseif cmd=="mode" and gear_categories[w[2]] and ({existing=0,off=1,upgrade=2})[w[3]] then put("UpgradeMode"..gear_categories[w[2]],({existing=0,off=1,upgrade=2})[w[3]])
     elseif cmd~="status" then report("Usage: /ub gearupgrade on|off|status|preset balanced|damage|survival|mode <category> existing|off|upgrade") return end
-    report("Loot comparison dry run "..(opt("GearBrowser.UpgradeDryRun") and "on" or "off").." Â· "..#gear.store.view().." recent decisions")
+    report("Loot comparison dry run "..(opt("GearBrowser.UpgradeDryRun") and "on" or "off").." · "..#gear.store.view().." recent decisions")
 end
 
 local function details(document,s,compare)
@@ -231,7 +231,7 @@ local function preview(capture,s,requests)
 end
 local function confirm(token,s,requests)
     begin("confirm")
-    load_baseline(s,requests,function(saved,err,_,s2,group)
+    load_baseline(s,requests,function(saved,err,reqs0,s2,group)
         if err then finish("confirm",false,err,s2) return end
         local doc=gear.pending_doc
         local revision=saved and saved.revision or 0
@@ -251,11 +251,11 @@ local function confirm(token,s,requests)
         end
         -- keep the replaced native baseline beside the new one, as the client's .bak did
         if saved and group==NATIVE then
-            profile(requests,"save",NATIVE,key.."-bak",saved,function(e,reqs,s3)
+            profile(reqs0,"save",NATIVE,key.."-bak",saved,function(e,reqs,s3)
                 if not e.ok then finish("confirm",false,"Could not save gear baseline",s3) return end
                 write(reqs)
             end)
-        else write(requests) end
+        else write(reqs0) end
     end)
 end
 -- item is the candidate row (inventory item, or the copy a loot observation captured).
