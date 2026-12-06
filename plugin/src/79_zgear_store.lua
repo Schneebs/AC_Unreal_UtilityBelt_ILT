@@ -1,11 +1,14 @@
--- Character-local history is journaled outside the plugin's 64 KiB settings envelope.
+-- Character-local upgrade history, kept outside the plugin's 64 KiB settings envelope in UB's own profile library
+-- (gear_history/<server-character key>, profiles permission). The file holds the last 100 decisions and the last 512
+-- tokens, so a decision sent twice is stored once. Rows logged before the file loads wait in memory and are merged in.
 do
 local gear=ilt_commands.gearbaseline
 local store={}
 gear.store=store
+local GROUP="gear_history"
 local function reset()
-    store.rows,store.pending,store.loaded,store.cache,store.wanted={}, {},false,{},true
-    store.request,store.retry,store.offset,store.revision,store.legacy=nil,0,0,nil,nil
+    store.rows,store.pending,store.loaded,store.wanted,store.doc={}, {},false,false,nil
+    store.request,store.retry,store.dirty,store.key,store.broken,store.migrated=nil,0,false,nil,nil,nil
     store.serial=store.serial or 0
 end
 store.reset=reset
@@ -23,9 +26,25 @@ local function pack(row)
     end
     return result
 end
+store.pack=pack
 local function unpack_row(row)
-    if row.lines then row.explanation={};for _,parts in ipairs(row.lines) do row.explanation[#row.explanation+1]=table.concat(parts) end;row.lines=nil end
-    return row
+    local out={}
+    for k,v in pairs(row) do out[k]=v end
+    if type(out.lines)=="table" then
+        out.explanation={}
+        for _,parts in ipairs(out.lines) do out.explanation[#out.explanation+1]=table.concat(parts) end
+        out.lines=nil
+    end
+    return out
+end
+-- Identical historical events differ only by their original position, so it is part of a legacy row's token.
+local function legacy_token(order,row)
+    local text=tostring(order).."|"..tostring(row.id)
+    for _,k in ipairs({"name","actual","rule","outcome","message"}) do
+        local v=type(row[k])=="string" and row[k] or ""
+        text=text.."|"..#v..":"..v
+    end
+    return "legacy-"..settings.profile_file_key(text)
 end
 function store.view()
     local old=settings.data.gear_upgrade_log
@@ -33,60 +52,100 @@ function store.view()
     return store.rows
 end
 function store.add(row,token)
-    if store.supported then store.pending[#store.pending+1]={row=row,token=token} end
+    store.serial=store.serial+1
+    store.pending[#store.pending+1]={row=row,token=token or ("row-"..tostring(row.id).."-"..store.serial)}
     store.rows[#store.rows+1]=row;if #store.rows>100 then table.remove(store.rows,1) end
 end
-function store.tick(s,requests)
-    store.supported=(s.capabilities or {}).gear_history==true
-    if not store.supported then return end
-    local now=s.time or 0
+-- Adds one packed row to the document unless its token is already there. True when it was new.
+local function append(doc,packed,token,legacy,order)
+    for _,t in ipairs(doc.tokens) do if t==token then return false end end
+    for _,r in ipairs(doc.rows) do if r.token==token then return false end end
+    packed.token,packed.legacy,packed.order=token,legacy,legacy and order or doc.revision+1
+    doc.rows[#doc.rows+1]=packed
+    -- legacy rows first, each group in its own order
+    table.sort(doc.rows,function(a,b)
+        if (a.legacy==true)~=(b.legacy==true) then return a.legacy==true end
+        return (tonumber(a.order) or 0)<(tonumber(b.order) or 0)
+    end)
+    while #doc.rows>100 do table.remove(doc.rows,1) end
+    doc.tokens[#doc.tokens+1]=token
+    while #doc.tokens>512 do table.remove(doc.tokens,1) end
+    doc.revision=doc.revision+1
+    return true
+end
+local function send(requests,op,data,now)
+    store.serial=store.serial+1
+    local id="ub_gear_history_"..store.serial
+    requests[#requests+1]={id=id,service="profiles",operation=op,group=GROUP,name=store.key,data=data}
+    store.request={id=id,op=op,deadline=now+8}
+end
+local function merge()
+    local doc=store.doc
     local old=settings.data.gear_upgrade_log
-    if old and not store.legacy then store.legacy=math.max(1,#old-99) end
+    if old and not store.migrated then
+        -- the last 100 old rows, in their old order; the settings copy stays until a file holding them is saved
+        for i=math.max(1,#old-99),#old do append(doc,pack(old[i]),legacy_token(i,old[i]),true,i) end
+        store.migrated,store.dirty=true,true
+    end
+    for _,p in ipairs(store.pending) do
+        if append(doc,pack(p.row),p.token,false) then store.dirty=true end
+    end
+    store.pending={}
+    store.rows={}
+    for _,row in ipairs(doc.rows) do store.rows[#store.rows+1]=unpack_row(row) end
+    store.loaded,store.wanted=true,false
+end
+function store.tick(s,requests)
+    local now=s.time or 0
+    if not s.server or not s.character_name then return end
+    local key=settings.profile_file_key(s.server.."-"..s.character_name)
+    if store.key~=key then reset();store.key=key end
+    if store.broken then return end
     local req=store.request
     if req then
         for _,e in ipairs(s.events or {}) do
             if e.type=="result" and e.id==req.id then
                 store.request=nil
-                local data=e.data or {}
-                if not e.ok then store.retry=now+2;return end
-                if req.kind=="read" then
-                    if data.restart then store.cache,store.offset,store.revision={},0,nil
-                    elseif type(data.rows)=="table" and type(data.next)=="number" and type(data.total)=="number" then
-                        for _,row in ipairs(data.rows) do store.cache[#store.cache+1]=unpack_row(row) end
-                        store.offset,store.revision=data.next,data.revision
-                        if store.offset>=data.total then
-                            store.rows,store.loaded,store.wanted=store.cache,true,false
-                            for _,pending in ipairs(store.pending) do store.rows[#store.rows+1]=pending.row end
-                            while #store.rows>100 do table.remove(store.rows,1) end
-                            store.cache,store.offset,store.revision={},0,nil
-                        end
+                if not e.ok then
+                    -- an unreadable file stays as it is: nothing here overwrites it
+                    if req.op=="read" then store.broken=e.error or "Gear history is unreadable; original file retained" return end
+                    if req.op=="save" then store.dirty=true end
+                    store.retry=now+2
+                    return
+                end
+                if req.op=="list" then
+                    if e.exists then send(requests,"read",nil,now) return end
+                    store.doc={schema=1,revision=0,rows={},tokens={}};merge()
+                elseif req.op=="read" then
+                    local d=e.data
+                    if type(d)~="table" or type(d.rows)~="table" or type(d.tokens)~="table" or #d.rows>100 then
+                        store.broken="Gear history is unreadable; original file retained" return
                     end
-                elseif type(data.ack)=="string" and (req.kind=="legacy" or req.token==data.ack) then
-                    if req.kind=="legacy" then store.legacy=store.legacy+1
-                    else table.remove(store.pending,1) end
-                    store.wanted=true
+                    store.doc={schema=1,revision=tonumber(d.revision) or 0,rows=d.rows,tokens=d.tokens};merge()
+                elseif req.op=="save" and req.migrating and settings.data.gear_upgrade_log then
+                    settings.data.gear_upgrade_log=nil;settings.dirty=true
                 end
                 break
             end
         end
-        if store.request and now>=req.deadline then store.request=nil;store.retry=now+0.5 end
+        if store.request and now>=req.deadline then
+            if req.op=="save" then store.dirty=true end
+            store.request=nil;store.retry=now+0.5
+        end
         if store.request then return end
     end
     if now<store.retry then return end
-    if old and store.legacy>#old then
-        -- The existing saved state remains the recovery source until all old rows have been acknowledged.
-        settings.data.gear_upgrade_log=nil;settings.dirty=true;store.legacy=nil;old=nil
+    if not store.doc then
+        if store.wanted or #store.pending>0 or settings.data.gear_upgrade_log then send(requests,"list",nil,now) end
+        return
     end
-    local body,kind
-    if old then
-        kind="legacy";body={token="legacy",legacy=true,order=store.legacy,row=pack(old[store.legacy])}
-    elseif #store.pending>0 then
-        local first=store.pending[1];kind="append";body={token=first.token,row=pack(first.row)}
-    elseif store.wanted then
-        kind="read";body={offset=store.offset,revision=store.revision}
-    else return end
-    store.serial=store.serial+1;body.id="ub_gear_history_"..store.serial
-    body.service="import";body.operation=kind=="read" and "gear_history_read" or "gear_history_append"
-    store.request={id=body.id,kind=kind,token=body.token,deadline=now+8};requests[#requests+1]=body
+    if #store.pending>0 then merge() end
+    if store.dirty then
+        store.dirty=false
+        local migrating=store.migrated and settings.data.gear_upgrade_log~=nil
+        send(requests,"save",store.doc,now);store.request.migrating=migrating
+        -- at most one save every two seconds; rows logged meanwhile go in the next one
+        store.retry=now+2
+    end
 end
 end

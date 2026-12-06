@@ -4,7 +4,7 @@ ilt_commands.gearbaseline=gear
 function gear.reset()
     if gear.store then gear.store.reset() end
     if gear.history_reset then gear.history_reset() end
-    gear.capture,gear.pending,gear.saved,gear.request=nil,nil,nil,nil
+    gear.capture,gear.pending,gear.pending_doc,gear.saved,gear.request,gear.file,gear.cache=nil,nil,nil,nil,nil,nil,nil
     gear.observed,gear.last_observation={},nil
     gear.comparison,gear.result=nil,nil
     gear.status="No baseline loaded"
@@ -45,13 +45,6 @@ function gear.upgrade(rest,s)
     report("Loot comparison dry run "..(opt("GearBrowser.UpgradeDryRun") and "on" or "off").." Â· "..#gear.store.view().." recent decisions")
 end
 
-local function send(operation,requests,extra)
-    gear.serial=gear.serial+1
-    local r=extra or {}
-    r.id,r.service,r.operation="ub_gear_"..gear.serial,"import","gear_"..operation
-    requests[#requests+1]=r
-    gear.request={id=r.id,operation=operation,deadline=game.now+30}
-end
 local function details(document,s,compare)
     local rows,there,carried={}, {},{}
     for _,item in ipairs(s.inventory or {}) do carried[item.id]=true end
@@ -81,13 +74,225 @@ local function details(document,s,compare)
     end
     return rows
 end
+-- Baselines are files in UB's own profile library (profiles permission), one per server and character: gear_baseline
+-- for one saved here, r_gear for one UB Manager imported from retail UB. Comparison runs in Lua (78_gearcheck.lua).
+local gc=ilt_commands.gearcheck
+local NATIVE,IMPORTED="gear_baseline","r_gear"
+function gear.file_key(s) return settings.profile_file_key(tostring(s.server or "").."-"..tostring(s.character_name or "")) end
+local function profile(requests,op,group,name,data,done)
+    gear.serial=gear.serial+1
+    local id="ub_gear_"..gear.serial
+    requests[#requests+1]={id=id,service="profiles",operation=op,group=group,name=name,data=data}
+    gear.file={id=id,done=done,deadline=game.now+30}
+end
+local function valid(doc,s)
+    if type(doc)~="table" or doc.server~=s.server or doc.character~=s.character_name or doc.schema~=1
+        or type(doc.pieces)~="table" or #doc.pieces==0 or #doc.pieces>64 or (tonumber(doc.revision) or 0)<1 then return false end
+    local seen={}
+    for _,p in ipairs(doc.pieces) do
+        if type(p)~="table" then return false end
+        local id,class=math.tointeger(tonumber(p.id)),tonumber(p.object_class) or 0
+        if not id or id<1 or id>0xffffffff or seen[id] or class<2 or class>4 or (tonumber(p.equipped_slot) or 0)<=0 or type(p.name)~="string" then return false end
+        seen[id]=true
+    end
+    return true
+end
+-- done(doc,error,requests,s,group): no doc and no error means nothing saved or imported yet.
+local function load_baseline(s,requests,done)
+    local key=gear.file_key(s)
+    local function read(group,reqs)
+        profile(reqs,"read",group,key,nil,function(e,reqs2,s2)
+            if e.ok and valid(e.data,s2) then done(e.data,nil,reqs2,s2,group)
+            else done(nil,"Existing baseline is unreadable or belongs to another character",reqs2,s2) end
+        end)
+    end
+    profile(requests,"list",NATIVE,key,nil,function(e,reqs,s2)
+        if not e.ok then done(nil,e.error or "Gear baseline storage unavailable",reqs,s2)
+        elseif e.exists then read(NATIVE,reqs)
+        else
+            profile(reqs,"list",IMPORTED,key,nil,function(e2,reqs2,s3)
+                if not e2.ok then done(nil,e2.error or "Gear baseline storage unavailable",reqs2,s3)
+                elseif e2.exists then read(IMPORTED,reqs2)
+                else done(nil,nil,reqs2,s3) end
+            end)
+        end
+    end)
+end
+local function remember(s,doc,group) gear.cache={key=gear.file_key(s),doc=doc,native=group==NATIVE} end
+
+-- Numeric LootProps win over older appraisal text. Total armor level includes wearer buffs, so only the rolled
+-- armor modifier belongs here.
+local CATALOG={{19,379,"HP"},{25,0,"AL"},{28,370,"DR"},{29,374,"CDR"},{31,376,"Heal"},{32,0,"Dur"},{33,372,"Crit"},
+    {41,0,"FortV"},{42,0,"Mend"},{43,0,"Attr"},{44,0,"%HP"},{45,0,"Cheat"},{46,0,"Regen"},{47,0,"HP%"},{48,0,"LoH"},
+    {49,0,"Reinf"},{50,371,"DRes"},{51,375,"CDRes"},{52,373,"CRes"},{53,377,"NRes"},{54,0,"CoS"}}
+local function modifier_summary(piece,ints)
+    local function num(k) return tonumber(ints[tostring(k)]) or 0 end
+    local numeric=false
+    if num(58999)>=1 then for _,line in ipairs(CATALOG) do if ints[tostring(58000+line[1])]~=nil then numeric=true break end end end
+    local values={}
+    if not numeric then
+        for _,field in ipairs({"use","description"}) do
+            for _,b in ipairs(gc.bullets(piece[field])) do values[#values+1]=string.sub(b,1,120);if #values>=24 then break end end
+            if #values>0 then return string.sub(table.concat(values,", "),1,800) end
+        end
+        if num(58999)>=1 then return "Tier 11+ marker without numeric or text modifiers" end
+    end
+    for _,line in ipairs(CATALOG) do
+        if numeric or line[2]~=0 then
+            local v=gc.int32(num(numeric and 58000+line[1] or line[2]))
+            if v~=0 then values[#values+1]=line[3].." "..(v>0 and tostring(v) or "?") end
+        end
+    end
+    return table.concat(values,", ")
+end
+local function summary(doc)
+    local out={pieces={}}
+    for _,k in ipairs({"revision","saved_at","source","capture_notes","policy_version","token","server","character"}) do out[k]=doc[k] end
+    for _,piece in ipairs(doc.pieces or {}) do
+        local row={id=piece.id,name=piece.name,object_class=piece.object_class,equipped_slot=piece.equipped_slot,fresh=piece.fresh,identified=piece.identified}
+        if piece.retail~=nil then row.imported=true end
+        if type(piece.int_properties)=="table" then
+            row.modifiers=modifier_summary(piece,piece.int_properties)
+            row.tier=tonumber(piece.int_properties["50109"]) or 0
+            row.coverage=tonumber(piece.int_properties["218103821"]) or 0
+        end
+        if type(piece.spell_ids)=="table" then row.spell_count=#piece.spell_ids end
+        out.pieces[#out.pieces+1]=row
+    end
+    return out
+end
+local function now_iso(s)
+    local v=(s.clock_parts or {}).utc
+    if not v then return "" end
+    local f=math.floor
+    return string.format("%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",f(v.year),f(v.month),f(v.day),f(v.hour),f(v.minute),f(v.second),f((v.fraction or 0)/10000))
+end
+
+local function begin(operation,seconds) gear.request={operation=operation,deadline=game.now+(seconds or 30)} end
+local function finish(op,ok,data,s)
+    gear.request=nil
+    if not ok then gear.comparison=nil;report(data or "Gear baseline operation failed.") return end
+    if op=="check" then
+        local cmp=gear.comparison;gear.comparison=nil
+        if not cmp then return end
+        if cmp.observation then
+            local verdict=split_words(data[1])[1] or "InsufficientData"
+            if string.sub(verdict,-1)==":" then verdict=string.sub(verdict,1,-2) end
+            if opt("GearBrowser.UpgradeDryRun") then loot_report(cmp.observation,verdict,data) end
+        else
+            gear.result=data;report(cmp.name.." ("..cmp.preset.."): "..data[1])
+            for i=2,#data do chat_line(data[i]) end
+        end
+        return
+    end
+    local doc=data
+    if op=="preview" then gear.pending=doc;report("Gear baseline preview. Use /ub gearbaseline confirm to save.")
+    else
+        gear.saved=doc
+        if op=="confirm" then gear.pending=nil end
+        report(doc.revision==0 and "No saved gear baseline." or "Gear baseline revision "..tostring(doc.revision).." · "..tostring(doc.saved_at or ""))
+    end
+    for _,line in ipairs(details(doc,s,op~="preview" and doc.revision~=0)) do chat_line(line) end
+end
+
+local function show(s,requests)
+    begin("show")
+    load_baseline(s,requests,function(doc,err,_,s2,group)
+        if err then finish("show",false,err,s2) return end
+        if doc then remember(s2,doc,group) end
+        finish("show",true,doc and summary(doc) or {revision=0,pieces={}},s2)
+    end)
+end
+local PIECE_FIELDS={"id","wcid","name","object_class","equipped_slot","identified","appraisal_received_at","int_properties",
+    "spell_ids","inherent_spell_ids","active_spell_ids"}
+local function preview(capture,s,requests)
+    begin("preview")
+    load_baseline(s,requests,function(saved,err,_,s2)
+        if err then finish("preview",false,err,s2) return end
+        local before={}
+        for _,row in ipairs(capture.rows) do before[row.id]=row.before end
+        local pieces={}
+        for _,item in ipairs(worn(s2)) do
+            local stamp=before[item.id]
+            if not stamp then finish("preview",false,"Worn gear changed during capture",s2) return end
+            before[item.id]=nil
+            local piece={}
+            for _,k in ipairs(PIECE_FIELDS) do piece[k]=item[k] end
+            local strings=type(item.string_properties)=="table" and item.string_properties or {}
+            if item.identified then piece.use,piece.description=strings["14"] or "",strings["16"] or "" end
+            piece.fresh=(item.appraisal_received_at or 0)>stamp
+            pieces[#pieces+1]=piece
+        end
+        if next(before) or #pieces==0 then finish("preview",false,"Worn gear changed during capture",s2) return end
+        gear.pending_doc={schema=1,revision=saved and saved.revision or 0,server=s2.server,character=s2.character_name,
+            token=string.format("p%d-%d",gear.serial,math.floor(game.now*1000)),pieces=pieces}
+        finish("preview",true,summary(gear.pending_doc),s2)
+    end)
+end
+local function confirm(token,s,requests)
+    begin("confirm")
+    load_baseline(s,requests,function(saved,err,_,s2,group)
+        if err then finish("confirm",false,err,s2) return end
+        local doc=gear.pending_doc
+        local revision=saved and saved.revision or 0
+        if not doc or doc.token~=token or doc.server~=s2.server or doc.character~=s2.character_name or doc.revision~=revision then
+            finish("confirm",false,"Preview expired or baseline changed; capture again",s2) return
+        end
+        local next_doc={}
+        for k,v in pairs(doc) do next_doc[k]=v end
+        next_doc.revision,next_doc.source,next_doc.saved_at,next_doc.token=revision+1,"native",now_iso(s2),nil
+        local key=gear.file_key(s2)
+        local function write(reqs)
+            profile(reqs,"save",NATIVE,key,next_doc,function(e,_,s3)
+                if not e.ok then finish("confirm",false,"Could not save gear baseline",s3) return end
+                gear.pending_doc=nil;remember(s3,next_doc,NATIVE)
+                finish("confirm",true,summary(next_doc),s3)
+            end)
+        end
+        -- keep the replaced native baseline beside the new one, as the client's .bak did
+        if saved and group==NATIVE then
+            profile(requests,"save",NATIVE,key.."-bak",saved,function(e,reqs,s3)
+                if not e.ok then finish("confirm",false,"Could not save gear baseline",s3) return end
+                write(reqs)
+            end)
+        else write(requests) end
+    end)
+end
+-- item is the candidate row (inventory item, or the copy a loot observation captured).
+local function check(item,preset,s,requests)
+    begin("check",20)
+    local function run(s2)
+        local cache=gear.cache
+        if not cache or not cache.doc then finish("check",false,"Save or import a gear baseline first",s2) return end
+        if not cache.pieces then
+            cache.pieces=gc.read_all(cache.doc.pieces)
+            if not cache.pieces then finish("check",false,"Could not compare these appraisal records",s2) return end
+        end
+        local row=item
+        if row.int_properties==nil or row.identified==nil then
+            row={}
+            for k,v in pairs(item) do row[k]=v end
+            if row.int_properties==nil then row.int_properties={} end
+            if row.identified==nil then row.identified=false end
+        end
+        local candidate=gc.read(row)
+        local result=candidate and gc.compare_pieces(candidate,cache.pieces,preset)
+        if not result then finish("check",false,"Could not compare these appraisal records",s2) return end
+        finish("check",true,gc.explain(result),s2)
+    end
+    if gear.cache and gear.cache.key==gear.file_key(s) then run(s) return end
+    load_baseline(s,requests,function(doc,err,_,s2,group)
+        if err then finish("check",false,err,s2) return end
+        gear.cache=nil
+        if doc then remember(s2,doc,group) end
+        run(s2)
+    end)
+end
 function gear.command(rest,s,requests)
     if not leaftide_active(s.server) then report("Gear baseline requires InfiniteLeaftide or ForceLeaftideFeatures.") return end
-    if not (s.capabilities or {}).gear_baseline then report("Gear baseline storage requires an updated client.") return end
     local op=string.lower(trim(rest))
     local preset=(string.sub(op,1,6)=="check " and trim(string.sub(op,7))) or (op=="check" and "balanced")
     if preset then
-        if not (s.capabilities or {}).gear_check then report("Selected item comparison requires the matching Windows client.") return end
         if preset~="balanced" and preset~="damage" and preset~="survival" then report("Choose balanced, damage or survival.") return end
         if gear.capture or gear.request or gear.comparison then report("A gear operation is already in progress.") return end
         local picked
@@ -101,8 +306,9 @@ function gear.command(rest,s,requests)
     if gear.comparison then report("A gear comparison is in progress.") return end
     if op=="cancel" then
         if gear.request and gear.request.operation=="confirm" then report("The baseline save is already in progress.") return end
-        gear.capture,gear.pending=nil,nil
-        send("cancel",requests);return
+        gear.capture,gear.pending,gear.pending_doc=nil,nil,nil
+        report("Gear baseline preview canceled.")
+        return
     end
     if gear.capture or gear.request then report("A gear baseline operation is already in progress.") return end
     if op=="save" then
@@ -111,18 +317,30 @@ function gear.command(rest,s,requests)
         end
         local capture={}
         for _,item in ipairs(worn(s)) do capture[#capture+1]={id=item.id,before=item.appraisal_received_at or 0} end
-        gear.pending=nil
+        gear.pending,gear.pending_doc=nil,nil
         if #capture==0 then report("You are not wearing armor, clothing or jewelry.") return end
         gear.capture={rows=capture,deadline=game.now+12,queued={}}
         report("Reading "..#capture.." worn pieces. Confirm the preview to save it.")
     elseif op=="confirm" then
         if not gear.pending then report("Run /ub gearbaseline save to preview your worn gear first.") return end
-        send("confirm",requests,{token=gear.pending.token})
-    elseif op=="show" or op=="" then send("show",requests)
+        confirm(gear.pending.token,s,requests)
+    elseif op=="show" or op=="" then show(s,requests)
     else report("Usage: /ub gearbaseline show|save|confirm|cancel|check [balanced|damage|survival]") end
+end
+local function find_item(s,id)
+    for _,list in ipairs({s.inventory or {},s.contents or {}}) do
+        for _,item in ipairs(list) do if item.id==id then return item end end
+    end
 end
 function gear.tick(s,requests)
     gear.store.tick(s,requests)
+    local f=gear.file
+    if f then
+        for _,e in ipairs(s.events or {}) do
+            if e.type=="result" and e.id==f.id then gear.file=nil;f.done(e,requests,s) break end
+        end
+        if gear.file==f and game.now>=f.deadline then gear.file=nil;f.done({ok=false,error="Gear baseline storage timed out."},requests,s) end
+    end
     for _,e in ipairs(s.events or {}) do
         gear.history_event(e,s)
         if e.type=="gear_observation" and opt("GearBrowser.UpgradeDryRun") and leaftide_active(s.server) and gear_categories[string.lower(e.category or "")] then
@@ -133,40 +351,11 @@ function gear.tick(s,requests)
         elseif e.type=="click" and e.id=="ub_gear_save" then gear.command(gear.pending and "confirm" or "save",s,requests)
         elseif e.type=="click" and e.id=="ub_gear_show" then gear.command("show",s,requests)
         elseif e.type=="click" and e.id=="ub_gear_cancel" then gear.command("cancel",s,requests)
-        elseif e.type=="result" and gear.request and e.id==gear.request.id then
-            local op=gear.request.operation;gear.request=nil
-            if not e.ok then gear.comparison=nil;report(e.error or "Gear baseline operation failed.")
-            elseif op=="check" or op=="check_result" then
-                local cmp,data=gear.comparison,e.data or {}
-                if cmp then
-                    if data.token then cmp.token=data.token;cmp.poll=game.now+0.1
-                    elseif data.waiting then cmp.poll=game.now+0.25
-                    elseif type(data.lines)=="table" and #data.lines>0 then
-                        gear.comparison=nil
-                        if cmp.observation then
-                            local verdict=split_words(data.lines[1])[1] or "InsufficientData"
-                            if string.sub(verdict,-1)==":" then verdict=string.sub(verdict,1,-2) end
-                            if opt("GearBrowser.UpgradeDryRun") then loot_report(cmp.observation,verdict,data.lines) end
-                        else gear.result=data.lines;report(cmp.name.." ("..cmp.preset.."): "..data.lines[1])
-                        for i=2,#data.lines do chat_line(data.lines[i]) end end
-                    else gear.comparison=nil;report("Gear comparison returned an incomplete response.") end
-                end
-            elseif op=="cancel" then report("Gear baseline preview canceled.")
-            elseif op=="show" or op=="preview" or op=="confirm" then
-                local doc=e.data
-                if type(doc)~="table" then report("Gear baseline response was incomplete.") return end
-                if op=="preview" then gear.pending=doc;report("Gear baseline preview. Use /ub gearbaseline confirm to save.")
-                else gear.saved=doc
-                    if op=="confirm" then gear.pending=nil end
-                    report(doc.revision==0 and "No saved gear baseline." or "Gear baseline revision "..tostring(doc.revision).." · "..tostring(doc.saved_at or ""))
-                end
-                for _,line in ipairs(details(doc,s,op~="preview" and doc.revision~=0)) do chat_line(line) end
-            end
         end
     end
     if gear.request and game.now>=gear.request.deadline then
-        local compare=gear.request.operation=="check" or gear.request.operation=="check_result"
-        gear.request=nil
+        local compare=gear.request.operation=="check"
+        gear.request,gear.file=nil,nil
         if compare then gear.comparison=nil;report("Gear comparison request timed out.")
         else report("Gear baseline request timed out. Use show to check the saved revision.") end
     end
@@ -174,25 +363,24 @@ function gear.tick(s,requests)
         local row=table.remove(gear.observed,1)
         if opt("GearBrowser.UpgradeMode"..row.category)~=2 then loot_report(row,nil)
         else
-            local preset=({"balanced","damage","survival"})[(opt("GearBrowser.UpgradePreset") or 0)+1] or "balanced"
-            gear.comparison={id=row.id,preset=preset,observation=row,deadline=game.now+20}
-            send("check",requests,{item=row.id,preset=preset,observation=row.token})
+            -- the client hands the looted item over with the observation, so a transfer since then doesn't matter
+            local item=type(row.item)=="table" and row.item or find_item(s,row.id)
+            if not item then loot_report(row,"InsufficientData",{"InsufficientData: the observed item was not captured"})
+            else
+                local preset=({"balanced","damage","survival"})[(opt("GearBrowser.UpgradePreset") or 0)+1] or "balanced"
+                gear.comparison={id=row.id,preset=preset,observation=row}
+                check(item,preset,s,requests)
+            end
         end
     end
     local cmp=gear.comparison
-    if cmp and not gear.request then
-        if cmp.token then
-            if game.now>=cmp.deadline then gear.comparison=nil;report("Gear comparison timed out.")
-            elseif game.now>=(cmp.poll or 0) then send("check_result",requests,{token=cmp.token}) end
-        else
-            local current
-            for _,item in ipairs(s.inventory or {}) do if item.id==cmp.id then current=item break end end
-            if not current then gear.comparison=nil;report("Selected item left your inventory.")
-            elseif current.identified or game.now>=cmp.deadline then
-                send("check",requests,{item=cmp.id,preset=cmp.preset});cmp.deadline=game.now+20
-            elseif not cmp.queued and #quests.identify_queue==0 then
-                quests.identify_queue[1]=cmp.id;cmp.queued=true
-            end
+    if cmp and not gear.request and not cmp.observation then
+        local current
+        for _,item in ipairs(s.inventory or {}) do if item.id==cmp.id then current=item break end end
+        if not current then gear.comparison=nil;report("Selected item left your inventory.")
+        elseif current.identified or game.now>=cmp.deadline then check(current,cmp.preset,s,requests)
+        elseif not cmp.queued and #quests.identify_queue==0 then
+            quests.identify_queue[1]=cmp.id;cmp.queued=true
         end
     end
     local capture=gear.capture
@@ -211,7 +399,7 @@ function gear.tick(s,requests)
         end
     end
     if fresh or game.now>=capture.deadline then
-        gear.capture=nil;send("preview",requests,{pieces=capture.rows})
+        gear.capture=nil;preview(capture,s,requests)
     end
 end
 function gear.page(s)
