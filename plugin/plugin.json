@@ -5,7 +5,7 @@
   "name": "UtilityBelt",
   "short_name": "UB",
   "version": "0.0.0-dev",
-  "description": "UtilityBelt for AC:Unreal: a port of the retail UtilityBelt Decal plugin. Settings, /ub opt (as /plugin utilitybelt opt), Quests, and the ILT Bank, QB, XP Calc, Augs and Enlightenment tools.",
+  "description": "UtilityBelt for AC:Unreal: a port of the retail UtilityBelt Decal plugin. Settings, /ub opt, Quests, and the ILT Bank, QB, XP Calc, Augs and Enlightenment tools.",
   "permissions": [
     "chat",
     "chat_filter",
@@ -29,6 +29,8 @@
     "markers",
     "ui"
   ],
+  "provides": ["quest_tracker", "global_variables", "mini_window"],
+  "chat_alias": "ub",
   "settings": [],
   "snapshot_fields": [
     "client_bus",
