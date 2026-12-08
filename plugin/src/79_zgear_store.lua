@@ -20,7 +20,7 @@ local function reset()
                 end
             end
         end
-        for _,p in ipairs(store.pending) do entries[#entries+1]={packed=store.pack(p.row),token=p.token} end
+        for _,p in ipairs(store.pending) do entries[#entries+1]={packed=p.packed or store.pack(p.row),token=p.token,legacy=p.legacy,order=p.order} end
         if #entries>0 then
             store.departing=store.departing or {}
             store.departing[#store.departing+1]={key=store.key,entries=entries,retry=0}
@@ -123,7 +123,7 @@ local function merge()
         store.migrated,store.dirty=true,true
     end
     for _,p in ipairs(store.pending) do
-        if append(doc,seen,pack(p.row),p.token,false) then store.dirty=true end
+        if append(doc,seen,p.packed or pack(p.row),p.token,p.legacy,p.order) then store.dirty=true end
     end
     finish(doc)
     store.pending={}
@@ -198,6 +198,15 @@ function store.tick(s,requests)
         local carry=store.key==nil and store.pending or nil
         reset();store.key=key
         if carry then store.pending=carry end
+        -- One writer per file: rows still waiting in a departing job for this character move back to the active store,
+        -- which merges them with what is on disk, and the job (with its older document) is dropped.
+        for i=#(store.departing or {}),1,-1 do
+            local job=store.departing[i]
+            if job.key==key then
+                for _,e in ipairs(job.entries) do store.pending[#store.pending+1]={packed=e.packed,token=e.token,legacy=e.legacy,order=e.order} end
+                table.remove(store.departing,i)
+            end
+        end
     end
     depart(s,requests,now)
     if store.broken then return end

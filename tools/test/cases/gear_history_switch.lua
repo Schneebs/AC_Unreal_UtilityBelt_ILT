@@ -77,4 +77,19 @@ step("Echo",nil,function(_,h)
     h.ok(has("Delta","d1"),"decision logged before Delta's file loaded saved under Delta after a failed save")
     h.ok(not has("Echo","d1"),"and not under Echo")
 end)
+-- Foxtrot's departing save keeps failing and the player comes back: the active store takes the rows over, and the
+-- old departing document is never written over what the active store saves.
+step("Foxtrot")
+step("Foxtrot",obs("f1"),function() fail_saves=3 end)
+step("Golf",nil,nil,0.1)
+for _=1,4 do step("Golf") end
+step("Foxtrot",obs("f2"))
+for _=1,12 do step("Foxtrot") end
+step("Foxtrot",nil,function(_,h)
+    h.ok(has("Foxtrot","f1") and has("Foxtrot","f2"),"rows from before and after the return both saved under Foxtrot")
+end)
+for _=1,6 do step("Foxtrot",nil,nil,5) end
+step("Foxtrot",nil,function(_,h)
+    h.ok(has("Foxtrot","f2"),"no late departing save overwrote the newer row")
+end)
 return {name="Gear history keeps rows across a character switch and retries a failed read",steps=steps}

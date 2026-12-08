@@ -207,7 +207,7 @@ end
 local function show(s,requests)
     begin("show")
     load_baseline(s,requests,function(doc,err,_,s2,group)
-        if err then finish("show",false,err,s2) return end
+        if err then gear.cache=nil;finish("show",false,err,s2) return end
         -- every successful load replaces the cache, so a removed file is not compared against later
         if doc then remember(s2,doc,group) else gear.cache=nil end
         finish("show",true,doc and summary(doc) or {revision=0,pieces={}},s2)

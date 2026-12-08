@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using UBManager;
 // Retail gear baselines land where the Lua plugin looks for them (profiles group r_gear, file named by
 // settings.profile_file_key), and files the client used to keep under GearBaselines move into the plugin's own groups.
@@ -24,8 +25,10 @@ internal static class ManagerGearImport
                 "{\"Schema\":1,\"World\":\"InfiniteLeaftide\",\"Character\":\"Gear tester\",\"Revision\":4,\"Pieces\":[{\"ObjectId\":10,\"ObjectClass\":4,\"EquippedSlots\":262144,\"Name\":\"Ring\",\"Format\":1,\"RawUse\":\"Modifiers:\\n- Damage Rating +20\"}]}");
             var target=new ClientTarget {ClientPluginsDir=Path.Combine(root,"client")};
             var profiles=Path.Combine(target.ClientPluginsDir,"Profiles","utilitybelt");
-            Put(profiles,@"GearBaselines\InfiniteLeaftide\Gear tester\gear-baseline.json","{\"schema\":1,\"revision\":2}");
-            Put(profiles,@"GearBaselines\InfiniteLeaftide\Gear tester\gear-baseline.json.bak","{\"schema\":1,\"revision\":1}");
+            Put(profiles,@"GearBaselines\InfiniteLeaftide\Gear tester\gear-baseline.json","{\"schema\":1,\"revision\":2,\"server\":\"InfiniteLeaftide\",\"character\":\"Gear tester\",\"pieces\":[{\"id\":10,\"object_class\":4,\"equipped_slot\":262144,\"name\":\"Ring\"}]}");
+            // a baseline the plugin would reject stays behind, so it can't hide an r_gear file
+            Put(profiles,@"GearBaselines\InfiniteLeaftide\Owner only\gear-baseline.json","{\"schema\":1,\"revision\":2}");
+            Put(profiles,@"GearBaselines\InfiniteLeaftide\Gear tester\gear-baseline.json.bak","{\"schema\":1,\"revision\":1,\"server\":\"InfiniteLeaftide\",\"character\":\"Gear tester\",\"pieces\":[{\"id\":10,\"object_class\":4,\"equipped_slot\":262144,\"name\":\"Ring\"}]}");
             Put(profiles,@"GearBaselines\InfiniteLeaftide\Gear tester\gear-upgrade-history.json","{\"revision\":3,\"rows\":[],\"tokens\":[]}");
             Put(profiles,@"GearBaselines\InfiniteLeaftide\Broken\gear-upgrade-history.json","{not json");
             var library=target.LibraryDir("utilitybelt");
@@ -41,6 +44,7 @@ internal static class ManagerGearImport
             Check(File.ReadAllText(Path.Combine(library,"gear_baseline",Key+"-bak.json")).Contains("\"revision\":1"),"native backup moved beside it");
             Check(File.Exists(Path.Combine(library,"gear_history",Key+".json")),"upgrade history moved into gear_history");
             Check(notes.Exists(n=>n.Contains("Broken")),"unreadable old file skipped with a note");
+            Check(notes.Exists(n=>n.Contains("Owner only"))&&!Directory.GetFiles(Path.Combine(library,"gear_baseline"),"*Owner_only*").Any(),"baseline the plugin would reject left behind with a note");
 
             // a second run never overwrites what the plugin has saved since
             File.WriteAllText(Path.Combine(library,"gear_baseline",Key+".json"),"{\"schema\":1,\"revision\":9}");

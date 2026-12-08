@@ -49,7 +49,10 @@ namespace UBManager
                     {
                         if(!File.Exists(source)||File.Exists(target)) continue;
                         if(new FileInfo(source).Length>8*1024*1024) throw new InvalidDataException("exceeds 8 MiB");
-                        Json.ReadObjectFile(source); // copy only what parses
+                        // copy only what the plugin will read, so a rejected native file never hides a valid r_gear one
+                        var doc=Json.ReadObjectFile(source);
+                        if(f[1]=="gear_baseline" ? !PluginReadsBaseline(doc,Path.GetFileName(worldDir),Path.GetFileName(charDir)) : !PluginReadsHistory(doc))
+                            throw new InvalidDataException("not in the form the plugin reads; original left in place");
                         Directory.CreateDirectory(Path.GetDirectoryName(target));
                         File.Copy(source,target);
                     }
@@ -59,6 +62,18 @@ namespace UBManager
                 }
             }
         }
+        // The Lua plugin's checks (79_gearbaseline.lua valid, 79_zgear_store.lua store.valid), in outline.
+        private static bool PluginReadsBaseline(Dictionary<string,object> doc,string server,string character)
+        {
+            if(Number(doc,"schema")!=1 || Number(doc,"revision")<1 || Json.Get(doc,"server")!=server || Json.Get(doc,"character")!=character) return false;
+            if(!(doc.TryGetValue("pieces",out var data) && data is object[] pieces) || pieces.Length==0 || pieces.Length>64) return false;
+            foreach(var value in pieces)
+                if(!(value is Dictionary<string,object> piece) || Number(piece,"id")<1 || Number(piece,"equipped_slot")<=0 || Json.Get(piece,"name")==null) return false;
+            return true;
+        }
+        private static bool PluginReadsHistory(Dictionary<string,object> doc) =>
+            doc.TryGetValue("rows",out var rows) && rows is object[] list && list.Length<=100 && doc.TryGetValue("tokens",out var tokens) && tokens is object[] &&
+            (!doc.ContainsKey("schema") || Number(doc,"schema")==1);
         // A folder that cannot be listed is noted and skipped, so the retail import still runs.
         private static string[] Subdirectories(string dir,List<string> notes)
         {
