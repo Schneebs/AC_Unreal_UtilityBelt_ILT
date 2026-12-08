@@ -37,8 +37,8 @@ namespace UBManager
             if(!Directory.Exists(root)) return;
             var files=new[]{new[]{"gear-baseline.json","gear_baseline",""},new[]{"gear-baseline.json.bak","gear_baseline","-bak"},
                 new[]{"gear-upgrade-history.json","gear_history",""}};
-            foreach(var worldDir in Directory.GetDirectories(root))
-            foreach(var charDir in Directory.GetDirectories(worldDir))
+            foreach(var worldDir in Subdirectories(root,notes))
+            foreach(var charDir in Subdirectories(worldDir,notes))
             {
                 var key=ProfileKey(Path.GetFileName(worldDir),Path.GetFileName(charDir));
                 foreach(var f in files)
@@ -58,6 +58,13 @@ namespace UBManager
                     {notes.Add("Skipped "+source+": "+e.Message);}
                 }
             }
+        }
+        // A folder that cannot be listed is noted and skipped, so the retail import still runs.
+        private static string[] Subdirectories(string dir,List<string> notes)
+        {
+            try { return Directory.GetDirectories(dir); }
+            catch(Exception e) when(e is IOException || e is UnauthorizedAccessException || e is ArgumentException)
+            { notes.Add("Skipped "+dir+": "+e.Message); return new string[0]; }
         }
         private static long Number(Dictionary<string,object> row,string key,long fallback=0) =>
             row.TryGetValue(key,out var value) && long.TryParse(Convert.ToString(value,CultureInfo.InvariantCulture),out var n) ? n : fallback;

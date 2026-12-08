@@ -415,6 +415,16 @@ local function evaluate(candidate,baseline,replaces,name,policy)
     for _,p in ipairs(replaces) do replaced[p]=true end
     local after={}
     for _,p in ipairs(baseline) do if not replaced[p] then after[#after+1]=p end end
+    -- A capped or best-of stat depends on every worn piece, so an unknown one on kept gear can change the delta too.
+    for _,p in ipairs(after) do
+        for _,k in ipairs(p.unknown) do
+            if (MAX_WINS[k] or k==LIFE_ON_HIT) and matters(policy,k) then
+                local moved=(candidate.stats[k] or 0)~=0
+                for _,r in ipairs(replaces) do if (r.stats[k] or 0)~=0 then moved=true end end
+                if moved then return set_verdict(option,"InsufficientData","kept gear value unknown: "..key_name(k)) end
+            end
+        end
+    end
     after[#after+1]=candidate
 
     local keys,seen={},{}
@@ -524,6 +534,7 @@ local function describe(option)
     if #option.tolerated>0 then text=text.."; within tolerance "..changes(option.tolerated) end
     if #option.spells_lost>0 then text=text.."; spells lost "..table.concat(option.spells_lost,", ") end
     if #option.set_notes>0 then text=text.."; "..table.concat(option.set_notes,", ") end
+    if option.verdict==V.InsufficientData and option.reason then text=text.."; "..option.reason end
     return text
 end
 

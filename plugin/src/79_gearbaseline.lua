@@ -103,7 +103,7 @@ local function load_baseline(s,requests,done)
     local function read(group,reqs)
         profile(reqs,"read",group,key,nil,function(e,reqs2,s2)
             if e.ok and valid(e.data,s2) then done(e.data,nil,reqs2,s2,group)
-            else done(nil,"Existing baseline is unreadable or belongs to another character",reqs2,s2) end
+            else done(nil,"Existing baseline Library\\"..group.."\\"..key..".json is unreadable or belongs to another character; move it aside to capture a new one",reqs2,s2) end
         end)
     end
     profile(requests,"list",NATIVE,key,nil,function(e,reqs,s2)
@@ -171,7 +171,15 @@ end
 local function begin(operation,seconds) gear.request={operation=operation,deadline=game.now+(seconds or 30)} end
 local function finish(op,ok,data,s)
     gear.request=nil
-    if not ok then gear.comparison=nil;report(data or "Gear baseline operation failed.") return end
+    if not ok then
+        local cmp=gear.comparison;gear.comparison=nil
+        -- a loot observation that could not be compared is still a decision for the history
+        if op=="check" and cmp and cmp.observation and opt("GearBrowser.UpgradeDryRun") then
+            loot_report(cmp.observation,"InsufficientData",{"InsufficientData: "..tostring(data or "comparison failed")})
+            return
+        end
+        report(data or "Gear baseline operation failed.") return
+    end
     if op=="check" then
         local cmp=gear.comparison;gear.comparison=nil
         if not cmp then return end
@@ -199,7 +207,8 @@ local function show(s,requests)
     begin("show")
     load_baseline(s,requests,function(doc,err,_,s2,group)
         if err then finish("show",false,err,s2) return end
-        if doc then remember(s2,doc,group) end
+        -- every successful load replaces the cache, so a removed file is not compared against later
+        if doc then remember(s2,doc,group) else gear.cache=nil end
         finish("show",true,doc and summary(doc) or {revision=0,pieces={}},s2)
     end)
 end
@@ -307,6 +316,8 @@ function gear.command(rest,s,requests)
     if op=="cancel" then
         if gear.request and gear.request.operation=="confirm" then report("The baseline save is already in progress.") return end
         gear.capture,gear.pending,gear.pending_doc=nil,nil,nil
+        -- a profile lookup still running for the preview must not bring it back
+        if gear.request and gear.request.operation=="preview" then gear.request,gear.file=nil,nil end
         report("Gear baseline preview canceled.")
         return
     end

@@ -7,6 +7,9 @@ local store={}
 gear.store=store
 local GROUP="gear_history"
 local function reset()
+    -- Rows the outgoing character logged since its last save go out in one last save under its own key (sent on the next
+    -- tick, since a reset has no request list); its old settings log, if any, waits for its next login.
+    if store.key and store.doc and store.pending and (#store.pending>0 or store.dirty) and store.parting_save then store.parting_save() end
     store.rows,store.pending,store.loaded,store.wanted,store.doc={}, {},false,false,nil
     store.request,store.retry,store.dirty,store.key,store.broken,store.migrated=nil,0,false,nil,nil,nil
     store.serial=store.serial or 0
@@ -53,7 +56,10 @@ function store.view()
 end
 function store.add(row,token)
     store.serial=store.serial+1
-    store.pending[#store.pending+1]={row=row,token=token or ("row-"..tostring(row.id).."-"..store.serial)}
+    -- without a client token, the time keeps the token unique across sessions as well as within one
+    store.pending[#store.pending+1]={row=row,token=token or string.format("row-%s-%d-%d",tostring(row.id),math.floor((game.now or 0)*1000),store.serial)}
+    -- the file keeps 100 rows, so more than that waiting (history unreadable this session) would only be trimmed
+    if #store.pending>100 then table.remove(store.pending,1) end
     store.rows[#store.rows+1]=row;if #store.rows>100 then table.remove(store.rows,1) end
 end
 -- Adds one packed row to the document unless its token is already there (seen holds the document's tokens). True when
@@ -108,11 +114,25 @@ local function merge()
     for _,row in ipairs(doc.rows) do store.rows[#store.rows+1]=unpack_row(row) end
     store.loaded,store.wanted=true,false
 end
+function store.parting_save()
+    store.migrated=true;merge()
+    store.parting={key=store.key,doc=store.doc}
+end
 function store.tick(s,requests)
     local now=s.time or 0
     if not s.server or not s.character_name then return end
     local key=settings.profile_file_key(s.server.."-"..s.character_name)
-    if store.key~=key then reset();store.key=key end
+    if store.key~=key then
+        -- rows logged before the character was known belong to it
+        local carry=store.key==nil and store.pending or nil
+        reset();store.key=key
+        if carry then store.pending=carry end
+    end
+    if store.parting then
+        store.serial=store.serial+1
+        requests[#requests+1]={id="ub_gear_history_"..store.serial,service="profiles",operation="save",group=GROUP,name=store.parting.key,data=store.parting.doc}
+        store.parting=nil
+    end
     if store.broken then return end
     local req=store.request
     if req then
@@ -121,7 +141,8 @@ function store.tick(s,requests)
                 store.request=nil
                 if not e.ok then
                     -- an unreadable file stays as it is: nothing here overwrites it
-                    if req.op=="read" then store.broken=e.error or "Gear history is unreadable; original file retained" return end
+                    -- a failed read may be a passing lock: try again later, and never save without the file's rows
+                    if req.op=="read" then store.retry=now+30 return end
                     if req.op=="save" then store.dirty=true end
                     store.retry=now+2
                     return
@@ -131,7 +152,19 @@ function store.tick(s,requests)
                     store.doc={schema=1,revision=0,rows={},tokens={}};merge()
                 elseif req.op=="read" then
                     local d=e.data
-                    if type(d)~="table" or type(d.rows)~="table" or type(d.tokens)~="table" or #d.rows>100 then
+                    local ok=type(d)=="table" and type(d.rows)=="table" and type(d.tokens)=="table" and #d.rows<=100
+                    if ok then
+                        for _,r in ipairs(d.rows) do
+                            if type(r)~="table" or (r.token~=nil and type(r.token)~="string") or (r.lines~=nil and type(r.lines)~="table") then ok=false break end
+                            for _,parts in ipairs(type(r.lines)=="table" and r.lines or {}) do
+                                if type(parts)~="table" then ok=false break end
+                                for _,part in ipairs(parts) do if type(part)~="string" then ok=false break end end
+                            end
+                            if not ok then break end
+                        end
+                        for _,t in ipairs(ok and d.tokens or {}) do if type(t)~="string" then ok=false break end end
+                    end
+                    if not ok then
                         store.broken="Gear history is unreadable; original file retained" return
                     end
                     store.doc={schema=1,revision=tonumber(d.revision) or 0,rows=d.rows,tokens=d.tokens};merge()
