@@ -36,6 +36,9 @@ local CASES={
         lines={"Sidegrade","Downgrade: replaces Left Ring (left ring); gains Damage Rating +10; loses Max Health -40, Life on Hit -10","Sidegrade: replaces Right Ring (right ring); gains Damage Rating +20; loses Damage Resist -15","Damage Rating: text 25, numeric 30; numeric used","text lists Crit Chance but the numeric block does not; treated as absent"}},
     {name="malformed",preset="balanced",item={id=214,name="Bad Ring",object_class=4,equipped_slot=0,identified=true,int_properties={["218103822"]=786432,["58999"]=1,["58019"]=-1,["58028"]=5},spell_ids={},string_properties={}},
         lines={"InsufficientData: cannot read Max Health","malformed numeric value for Max Health"}},
+    -- not from the C# tool: a value that is not a number is unknown rather than zero
+    {name="unreadable",preset="balanced",item={id=216,name="Garbled Ring",object_class=4,equipped_slot=0,identified=true,int_properties={["218103822"]=786432,["58999"]=1,["58019"]="bad",["58028"]=5},spell_ids={},string_properties={}},
+        lines={"InsufficientData: cannot read Max Health","unreadable numeric value for Max Health"}},
     {name="bracers",preset="balanced",item={id=215,name="New Bracers",object_class=2,equipped_slot=0,identified=true,int_properties={["218103822"]=8192,["218103821"]=8192,["58999"]=1,["58046"]=7,["58028"]=2},spell_ids={},string_properties={["14"]="Modifiers:\n- Regeneration +7\n- Damage Rating +2"}},
         lines={"Sidegrade: replaces Bracers; gains Regeneration +2; loses Damage Rating -4"}},
     {name="marker_only",preset="balanced",item={id=216,name="Marker",object_class=4,equipped_slot=0,identified=true,int_properties={["218103822"]=786432,["58999"]=1},spell_ids={},string_properties={}},

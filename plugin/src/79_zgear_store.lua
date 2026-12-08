@@ -7,9 +7,26 @@ local store={}
 gear.store=store
 local GROUP="gear_history"
 local function reset()
-    -- Rows the outgoing character logged since its last save go out in one last save under its own key (sent on the next
-    -- tick, since a reset has no request list); its old settings log, if any, waits for its next login.
-    if store.key and store.doc and store.pending and (#store.pending>0 or store.dirty) and store.parting_save then store.parting_save() end
+    -- Rows the outgoing character logged that may not be on disk yet (waiting, unsaved, or in a save still in flight)
+    -- become a departing job under its own key, which reads that file, merges them in and saves until it succeeds. Its
+    -- old settings log, if any, waits for its next login.
+    if store.key and store.pending then
+        local entries={}
+        if store.doc and (store.dirty or store.request or #store.pending>0) then
+            for _,r in ipairs(store.doc.rows) do
+                if type(r.token)=="string" then
+                    local c={} for k,v in pairs(r) do c[k]=v end
+                    entries[#entries+1]={packed=c,token=r.token,legacy=r.legacy,order=r.order}
+                end
+            end
+        end
+        for _,p in ipairs(store.pending) do entries[#entries+1]={packed=store.pack(p.row),token=p.token} end
+        if #entries>0 then
+            store.departing=store.departing or {}
+            store.departing[#store.departing+1]={key=store.key,entries=entries,retry=0}
+            while #store.departing>4 do table.remove(store.departing,1) end
+        end
+    end
     store.rows,store.pending,store.loaded,store.wanted,store.doc={}, {},false,false,nil
     store.request,store.retry,store.dirty,store.key,store.broken,store.migrated=nil,0,false,nil,nil,nil
     store.serial=store.serial or 0
@@ -114,9 +131,63 @@ local function merge()
     for _,row in ipairs(doc.rows) do store.rows[#store.rows+1]=unpack_row(row) end
     store.loaded,store.wanted=true,false
 end
-function store.parting_save()
-    store.migrated=true;merge()
-    store.parting={key=store.key,doc=store.doc}
+-- A history document this store can merge without losing anything: schema 1 (or none, as the client wrote it), at most
+-- 100 rows, each a table with string token and lines made of strings, and string tokens.
+function store.valid(d)
+    if type(d)~="table" or type(d.rows)~="table" or type(d.tokens)~="table" or #d.rows>100 then return false end
+    if d.schema~=nil and d.schema~=1 then return false end
+    for _,r in ipairs(d.rows) do
+        if type(r)~="table" or (r.token~=nil and type(r.token)~="string") or (r.lines~=nil and type(r.lines)~="table") then return false end
+        for _,parts in ipairs(type(r.lines)=="table" and r.lines or {}) do
+            if type(parts)~="table" then return false end
+            for _,part in ipairs(parts) do if type(part)~="string" then return false end end
+        end
+    end
+    for _,t in ipairs(d.tokens) do if type(t)~="string" then return false end end
+    return true
+end
+-- One departing job at a time: list, read if the file exists, merge its rows in, save; retried until the save lands.
+-- An unreadable file is left alone and the job dropped, as for the active character.
+local function depart(s,requests,now)
+    local job=store.departing and store.departing[1]
+    if not job then return end
+    local function done() table.remove(store.departing,1) end
+    local function ask(op,data)
+        store.serial=store.serial+1
+        job.request={id="ub_gear_history_part_"..store.serial,op=op,deadline=now+8}
+        requests[#requests+1]={id=job.request.id,service="profiles",operation=op,group=GROUP,name=job.key,data=data}
+    end
+    local function absorb(doc)
+        local seen={}
+        for _,t in ipairs(doc.tokens) do seen[t]=true end
+        for _,r in ipairs(doc.rows) do if r.token then seen[r.token]=true end end
+        for _,e in ipairs(job.entries) do append(doc,seen,e.packed,e.token,e.legacy,e.order) end
+        finish(doc)
+        job.doc=doc
+        ask("save",doc)
+    end
+    local req=job.request
+    if req then
+        for _,e in ipairs(s.events or {}) do
+            if e.type=="result" and e.id==req.id then
+                job.request=nil
+                if not e.ok then job.retry=now+(req.op=="read" and 30 or 2) return end
+                if req.op=="list" then
+                    if e.exists then ask("read") else absorb({schema=1,revision=0,rows={},tokens={}}) end
+                elseif req.op=="read" then
+                    local d=e.data
+                    if not store.valid(d) then done() return end
+                    absorb({schema=1,revision=tonumber(d.revision) or 0,rows=d.rows,tokens=d.tokens})
+                else done() end
+                return
+            end
+        end
+        if now>=req.deadline then job.request=nil;job.retry=now+0.5 end
+        return
+    end
+    if now<job.retry then return end
+    -- a save that failed is sent again as it was; otherwise start by finding the file
+    if job.doc then ask("save",job.doc) else ask("list") end
 end
 function store.tick(s,requests)
     local now=s.time or 0
@@ -128,11 +199,7 @@ function store.tick(s,requests)
         reset();store.key=key
         if carry then store.pending=carry end
     end
-    if store.parting then
-        store.serial=store.serial+1
-        requests[#requests+1]={id="ub_gear_history_"..store.serial,service="profiles",operation="save",group=GROUP,name=store.parting.key,data=store.parting.doc}
-        store.parting=nil
-    end
+    depart(s,requests,now)
     if store.broken then return end
     local req=store.request
     if req then
@@ -152,18 +219,7 @@ function store.tick(s,requests)
                     store.doc={schema=1,revision=0,rows={},tokens={}};merge()
                 elseif req.op=="read" then
                     local d=e.data
-                    local ok=type(d)=="table" and type(d.rows)=="table" and type(d.tokens)=="table" and #d.rows<=100
-                    if ok then
-                        for _,r in ipairs(d.rows) do
-                            if type(r)~="table" or (r.token~=nil and type(r.token)~="string") or (r.lines~=nil and type(r.lines)~="table") then ok=false break end
-                            for _,parts in ipairs(type(r.lines)=="table" and r.lines or {}) do
-                                if type(parts)~="table" then ok=false break end
-                                for _,part in ipairs(parts) do if type(part)~="string" then ok=false break end end
-                            end
-                            if not ok then break end
-                        end
-                        for _,t in ipairs(ok and d.tokens or {}) do if type(t)~="string" then ok=false break end end
-                    end
+                    local ok=store.valid(d)
                     if not ok then
                         store.broken="Gear history is unreadable; original file retained" return
                     end

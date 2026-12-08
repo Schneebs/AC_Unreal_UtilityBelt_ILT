@@ -237,10 +237,14 @@ end
 -- exception is a piece with the version marker and no lines at all, the server's sign of a text-only block.
 function gc.read(row)
     if type(row)~="table" or type(row.int_properties)~="table" then return nil,"Missing appraisal integers." end
-    local ints={}
+    local ints,unreadable={}, {}
     for k,v in pairs(row.int_properties) do
         local key=math.tointeger(tonumber(k))
-        if key then ints[key]=int32(v) end
+        if key then
+            ints[key]=int32(v)
+            -- a value that is not a number is unknown, not zero
+            if type(v)~="boolean" and tonumber(v)==nil then unreadable[key]=true end
+        end
     end
     if row.equipped_slot~=nil then ints[EQUIPPED]=int32(row.equipped_slot) end
     local function I(key) return ints[key] or 0 end
@@ -272,6 +276,9 @@ function gc.read(row)
     local numeric=false
     for _,m in ipairs(MODS) do if ints[m.value_id] then numeric=true break end end
 
+    for _,m in ipairs(MODS) do
+        if unreadable[m.value_id] then add_unknown(piece,m.key);piece.warnings[#piece.warnings+1]="unreadable numeric value for "..m.name end
+    end
     if version>=1 and numeric then
         piece.format="Numeric";read_numeric(piece,ints,lines,zone_locked)
     elseif #lines>0 or zone_locked then
@@ -352,7 +359,7 @@ local function choices(candidate,baseline)
         return {{name=string.lower(cat),replaces=where(function(p) return p.equipped&candidate.equipable~=0 end)}}
     end
     if candidate.coverage==0 then return nil end
-    -- Armor and clothing clash by coverage, not equip mask: a doublet (0x6) and pants (0xC4) are worn together.
+    -- Armor and clothing clash by coverage, not equip mask: two pieces that cover any of the same bits can't both be worn.
     return {{name="coverage",replaces=where(function(p)
         return (p.object_class==2 or p.object_class==3) and p.category~="Cloak" and p.coverage&candidate.coverage~=0 end)}}
 end
@@ -416,12 +423,22 @@ local function evaluate(candidate,baseline,replaces,name,policy)
     local after={}
     for _,p in ipairs(baseline) do if not replaced[p] then after[#after+1]=p end end
     -- A capped or best-of stat depends on every worn piece, so an unknown one on kept gear can change the delta too.
+    -- An unappraised kept piece could hold any of them.
+    local function moved(k)
+        if (candidate.stats[k] or 0)~=0 then return true end
+        for _,r in ipairs(replaces) do if (r.stats[k] or 0)~=0 then return true end end
+        return false
+    end
     for _,p in ipairs(after) do
+        if p.incomplete then
+            for k in pairs(MAX_WINS) do
+                if matters(policy,k) and moved(k) then return set_verdict(option,"InsufficientData","kept piece "..p.name..": "..p.incomplete) end
+            end
+            if matters(policy,LIFE_ON_HIT) and moved(LIFE_ON_HIT) then return set_verdict(option,"InsufficientData","kept piece "..p.name..": "..p.incomplete) end
+        end
         for _,k in ipairs(p.unknown) do
-            if (MAX_WINS[k] or k==LIFE_ON_HIT) and matters(policy,k) then
-                local moved=(candidate.stats[k] or 0)~=0
-                for _,r in ipairs(replaces) do if (r.stats[k] or 0)~=0 then moved=true end end
-                if moved then return set_verdict(option,"InsufficientData","kept gear value unknown: "..key_name(k)) end
+            if (MAX_WINS[k] or k==LIFE_ON_HIT) and matters(policy,k) and moved(k) then
+                return set_verdict(option,"InsufficientData","kept gear value unknown: "..key_name(k))
             end
         end
     end
@@ -534,7 +551,7 @@ local function describe(option)
     if #option.tolerated>0 then text=text.."; within tolerance "..changes(option.tolerated) end
     if #option.spells_lost>0 then text=text.."; spells lost "..table.concat(option.spells_lost,", ") end
     if #option.set_notes>0 then text=text.."; "..table.concat(option.set_notes,", ") end
-    if option.verdict==V.InsufficientData and option.reason then text=text.."; "..option.reason end
+    if (option.verdict==V.InsufficientData or option.verdict==V.NeedsReview) and option.reason then text=text.."; "..option.reason end
     return text
 end
 

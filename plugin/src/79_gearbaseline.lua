@@ -92,7 +92,8 @@ local function valid(doc,s)
     for _,p in ipairs(doc.pieces) do
         if type(p)~="table" then return false end
         local id,class=math.tointeger(tonumber(p.id)),tonumber(p.object_class) or 0
-        if not id or id<1 or id>0xffffffff or seen[id] or class<2 or class>4 or (tonumber(p.equipped_slot) or 0)<=0 or type(p.name)~="string" then return false end
+        local slot=math.tointeger(tonumber(p.equipped_slot))
+        if not id or id<1 or id>0xffffffff or seen[id] or class<2 or class>4 or not slot or slot<=0 or type(p.name)~="string" then return false end
         seen[id]=true
     end
     return true
@@ -253,7 +254,8 @@ local function confirm(token,s,requests)
         local key=gear.file_key(s2)
         local function write(reqs)
             profile(reqs,"save",NATIVE,key,next_doc,function(e,_,s3)
-                if not e.ok then finish("confirm",false,"Could not save gear baseline",s3) return end
+                -- the save may still have landed: drop the cache so the next check reads what is on disk
+                if not e.ok then gear.cache=nil;finish("confirm",false,"Could not save gear baseline",s3) return end
                 gear.pending_doc=nil;remember(s3,next_doc,NATIVE)
                 finish("confirm",true,summary(next_doc),s3)
             end)
@@ -364,11 +366,11 @@ function gear.tick(s,requests)
         elseif e.type=="click" and e.id=="ub_gear_cancel" then gear.command("cancel",s,requests)
         end
     end
-    if gear.request and game.now>=gear.request.deadline then
-        local compare=gear.request.operation=="check"
-        gear.request,gear.file=nil,nil
-        if compare then gear.comparison=nil;report("Gear comparison request timed out.")
-        else report("Gear baseline request timed out. Use show to check the saved revision.") end
+    -- while a profile step is running, its own deadline decides; this only catches an operation left with none
+    if gear.request and not gear.file and game.now>=gear.request.deadline then
+        local op=gear.request.operation
+        if op=="check" then finish("check",false,"Gear comparison request timed out.",s)
+        else gear.request=nil;report("Gear baseline request timed out. Use show to check the saved revision.") end
     end
     if not gear.comparison and not gear.request and not gear.capture and gear.observed and #gear.observed>0 and opt("GearBrowser.UpgradeDryRun") then
         local row=table.remove(gear.observed,1)

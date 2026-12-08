@@ -1,7 +1,7 @@
 -- A decision logged just before a character switch is saved under the character that logged it, and a history read
 -- that fails once (a passing file lock) is retried instead of turning history off for the session.
 local function copy(v) if type(v)~="table" then return v end local t={} for k,x in pairs(v) do t[k]=copy(x) end return t end
-local fs,last,fail_reads={}, {},0
+local fs,last,fail_reads,fail_saves={}, {},0,0
 local function serve()
     local ev={}
     for _,r in ipairs(last) do
@@ -14,7 +14,10 @@ local function serve()
         elseif r.operation=="read" then
             if fail_reads>0 then fail_reads=fail_reads-1;ev[#ev+1]={type="result",id=r.id,ok=false,error="locked"}
             else ev[#ev+1]={type="result",id=r.id,ok=true,data=copy(fs[path])} end
-        elseif r.operation=="save" then fs[path]=copy(r.data);ev[#ev+1]={type="result",id=r.id,ok=true} end
+        elseif r.operation=="save" then
+            if fail_saves>0 then fail_saves=fail_saves-1;ev[#ev+1]={type="result",id=r.id,ok=false,error="disk full"}
+            else fs[path]=copy(r.data);ev[#ev+1]={type="result",id=r.id,ok=true} end
+        end
     end
     last={}
     return ev
@@ -51,6 +54,7 @@ step("Alpha",nil,function(_,h) h.ok(has("Alpha","a1"),"first decision saved for 
 -- logged one tick before the switch, inside the two-second save throttle
 step("Alpha",obs("a2"),nil,0.1)
 step("Bravo",nil,nil,0.1)
+for _=1,4 do step("Bravo") end
 step("Bravo",nil,function(_,h)
     h.ok(has("Alpha","a2"),"decision logged just before the switch saved under Alpha")
     h.ok(not has("Bravo","a2"),"and not under Bravo")
@@ -62,5 +66,15 @@ for _=1,4 do step("Charlie") end
 step("Charlie",nil,function(_,h)
     h.ok(has("Charlie","c0"),"existing rows kept after the retried read")
     h.ok(has("Charlie","c1"),"decision logged during the failed read saved after the retry")
+end)
+-- Delta logs a decision and switches away before its history file has even been looked up, and the first save of
+-- the departing rows fails: they still end up in Delta's file, beside the rows already there.
+step("Delta")
+step("Delta",obs("d1"),function() fail_saves=1 end)
+step("Echo",nil,nil,0.1)
+for _=1,12 do step("Echo") end
+step("Echo",nil,function(_,h)
+    h.ok(has("Delta","d1"),"decision logged before Delta's file loaded saved under Delta after a failed save")
+    h.ok(not has("Echo","d1"),"and not under Echo")
 end)
 return {name="Gear history keeps rows across a character switch and retries a failed read",steps=steps}
