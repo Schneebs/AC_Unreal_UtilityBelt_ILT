@@ -221,6 +221,8 @@ local function preview(capture,s,requests)
         if err then finish("preview",false,err,s2) return end
         local before={}
         for _,row in ipairs(capture.rows) do before[row.id]=row.before end
+        -- a cut-off inventory could hide a piece equipped meanwhile
+        if not s2.inventory or ilt_commands.inventory_truncated(s2) then finish("preview",false,"Inventory incomplete; capture again",s2) return end
         local pieces={}
         for _,item in ipairs(worn(s2)) do
             local stamp=before[item.id]

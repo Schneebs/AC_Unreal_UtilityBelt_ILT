@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 
 namespace UBManager
@@ -67,13 +68,32 @@ namespace UBManager
         {
             if(Number(doc,"schema")!=1 || Number(doc,"revision")<1 || Json.Get(doc,"server")!=server || Json.Get(doc,"character")!=character) return false;
             if(!(doc.TryGetValue("pieces",out var data) && data is object[] pieces) || pieces.Length==0 || pieces.Length>64) return false;
+            var ids=new HashSet<long>();
             foreach(var value in pieces)
-                if(!(value is Dictionary<string,object> piece) || Number(piece,"id")<1 || Number(piece,"equipped_slot")<=0 || Json.Get(piece,"name")==null) return false;
+            {
+                if(!(value is Dictionary<string,object> piece) || !(piece.TryGetValue("name",out var name) && name is string)) return false;
+                long id=Number(piece,"id"),cls=Number(piece,"object_class"),slot=Number(piece,"equipped_slot");
+                if(id<1 || id>uint.MaxValue || !ids.Add(id) || cls<2 || cls>4 || slot<=0) return false;
+            }
             return true;
         }
-        private static bool PluginReadsHistory(Dictionary<string,object> doc) =>
-            doc.TryGetValue("rows",out var rows) && rows is object[] list && list.Length<=100 && doc.TryGetValue("tokens",out var tokens) && tokens is object[] &&
-            (!doc.ContainsKey("schema") || Number(doc,"schema")==1);
+        private static bool PluginReadsHistory(Dictionary<string,object> doc)
+        {
+            if(!(doc.TryGetValue("rows",out var rows) && rows is object[] list && list.Length<=100 && doc.TryGetValue("tokens",out var tokens) && tokens is object[] tokenList)) return false;
+            if(doc.ContainsKey("schema") && Number(doc,"schema")!=1) return false;
+            foreach(var t in tokenList) if(!(t is string)) return false;
+            foreach(var value in list)
+            {
+                if(!(value is Dictionary<string,object> row)) return false;
+                if(row.TryGetValue("token",out var token) && token!=null && !(token is string)) return false;
+                if(row.TryGetValue("lines",out var lines) && lines!=null)
+                {
+                    if(!(lines is object[] parts)) return false;
+                    foreach(var part in parts) if(!(part is object[] texts) || texts.Any(x=>!(x is string))) return false;
+                }
+            }
+            return true;
+        }
         // A folder that cannot be listed is noted and skipped, so the retail import still runs.
         private static string[] Subdirectories(string dir,List<string> notes)
         {

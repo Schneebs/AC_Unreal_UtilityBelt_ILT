@@ -573,6 +573,13 @@ end
 function gc.read_all(rows)
     local pieces={}
     for i,row in ipairs(rows or {}) do
+        -- a row saved unappraised may carry no property map: read it as unappraised, like a candidate
+        if type(row)=="table" and row.int_properties==nil and row.identified~=true and row.identified~=1 then
+            local copy={}
+            for k,v in pairs(row) do copy[k]=v end
+            copy.int_properties,copy.identified={},false
+            row=copy
+        end
         local piece,err=gc.read(row)
         if not piece then return nil,err end
         pieces[i]=piece
