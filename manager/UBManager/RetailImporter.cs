@@ -117,6 +117,7 @@ namespace UBManager
             bool Wanted(string world) => worlds == null || worlds.Contains(world, StringComparer.OrdinalIgnoreCase);
             var library = target.LibraryDir(PluginInstaller.PluginId);
             Directory.CreateDirectory(library);
+            GearBaselineImporter.MigrateNative(library, notes);
             var equipment = new EquipmentImport();
             foreach (var old in Directory.GetDirectories(library, "r_*"))
                 if (!Path.GetFileName(old).Equals("r_equip", StringComparison.OrdinalIgnoreCase)) Directory.Delete(old, true);
